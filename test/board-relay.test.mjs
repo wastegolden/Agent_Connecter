@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
@@ -51,9 +51,10 @@ function producer(dir,version=1) {
       at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('received','owner_claimed','dispatched','queued_for_boundary',
         'acknowledged','stop_confirmed','artifact_preserved','unsupported','owner_offline','unknown')),
       code TEXT, evidence_ref TEXT, PRIMARY KEY(command_id,n)) STRICT;
-    CREATE TABLE session_pins(harness TEXT NOT NULL, session_id TEXT NOT NULL, holder TEXT NOT NULL,
+    CREATE TABLE session_pins(harness TEXT NOT NULL CHECK(harness IN ('codex','claude-code','antigravity','dsh')),
+      session_id TEXT NOT NULL, holder TEXT NOT NULL,
       reason TEXT NOT NULL CHECK(reason IN ('parked','dirty_workspace','cleanup_claim','cleaned')),
-      at INTEGER NOT NULL, CHECK((holder='') = (reason IN ('cleanup_claim','cleaned'))),
+      at INTEGER NOT NULL, claim TEXT, CHECK((holder='') = (reason IN ('cleanup_claim','cleaned'))),
       PRIMARY KEY(harness,session_id,holder,reason)) STRICT`)
   return {
     db,
@@ -244,7 +245,8 @@ test('Board v2 submits scoped commands over LAN and MCP, replays receipts and si
   assert.equal(server.store.history(job.id).decisions.length,0)
   assert.equal(server.store.get(job.id).status,'planning')
   db.prepare("UPDATE workers SET attempt_id='attempt-2' WHERE worker_id=?").run(workerId)
-  assert.deepEqual(await (await post(alice,initial)).json(),received)
+  for (const expectedAttemptId of ['attempt-1',otherTarget.attemptId])
+    await assert.rejects(post(alice,{...input,expectedAttemptId}),{status:409,code:'IDEMPOTENCY_CONFLICT'})
   assert.deepEqual(await service.call('connecter_board_command',{jobId:job.id,...input}),received)
   await assert.rejects(post(alice,{...input,payload:{text:'Different'}}),{status:409,code:'IDEMPOTENCY_CONFLICT'})
   assert.equal(db.prepare('SELECT count(*) AS n FROM board_events').get().n,1)
@@ -259,7 +261,11 @@ test('Board v2 submits scoped commands over LAN and MCP, replays receipts and si
     expectedAttemptId:current.attemptId,expectedControlRev:current.controlRev,action:'hold',payload:{}})
   assert.equal(hold.targetWorkerId,target.id)
   assert.equal(hold.receipts[0].status,'received')
-  assert.deepEqual(await service.call('connecter_board_command_status',{jobId:job.id,commandId:'hold-1'}),hold)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    assert.deepEqual(await getStatus(),received)
+    assert.deepEqual(await service.call('connecter_board_command_status',{jobId:job.id,commandId:'hold-1'}),hold)
+  } finally { db.exec('ROLLBACK') }
 
   // The host can acknowledge a command after the relay job finishes.
   server.store.change(()=>{const j=server.store.get(job.id);j.status='completed';server.store.save(j)})
@@ -428,6 +434,11 @@ test('receipt reads persist owner_offline only for the matching preempt attempt 
     db.prepare("UPDATE workers SET attempt_id='replacement' WHERE worker_id=?").run(id)
     assert.deepEqual(await read(),initial)
     db.prepare("UPDATE workers SET attempt_id='attempt-1' WHERE worker_id=?").run(id)
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      await assert.rejects(read(),{code:'BOARD_UNAVAILABLE',status:503})
+      assert.equal(db.prepare("SELECT count(*) AS n FROM command_receipts WHERE status='owner_offline' AND command_id=?").get(id).n,0)
+    } finally { db.exec('ROLLBACK') }
     const offline=await read()
     assert.equal(offline.receipts.at(-1).status,'owner_offline')
     assert.deepEqual(await read(),offline)
@@ -438,6 +449,66 @@ test('receipt reads persist owner_offline only for the matching preempt attempt 
     assert.ok(!JSON.parse(row.facts).pendingCommands.includes(id))
     assert.equal(db.prepare("SELECT count(*) AS n FROM board_events WHERE kind='receipt' AND worker_id=?").get(id).n,1)
   }
+})
+
+test('attempt and evidence handles are scoped by host key, job and type and survive a relay restart',async t=>{
+  const {board,server,config,root,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'handles'), request=remote(alice), path='/api/jobs/'+job.id+'/board'
+  await bind(job,binding)
+  board.worker(workerId,binding,{...facts,capabilities:{supportedActions:['hold']}})
+  const [target]=(await (await request(path)).json()).workers
+  const command={commandId:'handles',targetWorkerId:target.id,expectedAttemptId:target.attemptId,
+    expectedControlRev:0,action:'hold',payload:{}}
+  await (await request(path+'/commands',{method:'POST',body:JSON.stringify(command)})).json()
+  board.db.prepare("INSERT INTO command_receipts VALUES ('handles',2,?,'acknowledged','OK','attempt-1')").run(Date.now())
+  const view=await (await request(path+'/commands/handles')).json()
+  const attempt=view.expectedAttemptId, evidence=view.receipts[1].evidenceRef
+  const publicDigest=digest(JSON.stringify([job.id,'attempt-1'])).slice(0,32)
+  assert.equal(attempt,target.attemptId)
+  assert.notEqual(attempt.slice(2),publicDigest)
+  assert.notEqual(evidence.slice(2),publicDigest)
+  assert.notEqual(attempt.slice(2),evidence.slice(2))
+
+  const saved=server.store.get(job.id)
+  for (const dataDir of [config.dataDir,join(root,'second-relay')]) {
+    const store=new Store(dataDir)
+    try {
+      const reader=openBoardReader(config,store.boardHandleKey())
+      const receipt=reader.commandStatus(saved,alice.clientId,command.commandId)
+      if (dataDir===config.dataDir) {
+        assert.deepEqual(receipt,view)
+        assert.deepEqual(reader.submitCommand(saved,alice.clientId,command),view)
+        const otherJob=reader.commandStatus({...saved,id:'other-job'},alice.clientId,command.commandId)
+        assert.notEqual(otherJob.expectedAttemptId,attempt)
+        assert.notEqual(otherJob.receipts[1].evidenceRef,evidence)
+      } else {
+        assert.notEqual(receipt.expectedAttemptId,attempt)
+        assert.notEqual(receipt.receipts[1].evidenceRef,evidence)
+      }
+    } finally { store.db.close() }
+  }
+})
+
+test('receipt GET rechecks the host receipt committed between the read and write transactions',async t=>{
+  const {board,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'offline-recheck')
+  await bind(job,binding)
+  board.worker(workerId,binding,{...facts,mode:'delegate',ownerHost:hostname(),ownerPid:12345})
+  const request=remote(alice), path='/api/jobs/'+job.id+'/board'
+  const [target]=(await (await request(path)).json()).workers
+  const command={commandId:'recheck',targetWorkerId:target.id,expectedAttemptId:target.attemptId,
+    expectedControlRev:0,action:'preempt',payload:{}}
+  await (await request(path+'/commands',{method:'POST',body:JSON.stringify(command)})).json()
+  // The first snapshot has already read 'received' when it probes this PID.
+  t.mock.method(process,'kill',(pid,signal)=>{
+    assert.equal(pid,12345)
+    assert.equal(signal,0)
+    board.db.prepare("INSERT INTO command_receipts VALUES ('recheck',2,?,'artifact_preserved',NULL,NULL)").run(Date.now())
+    throw Object.assign(Error('owner exited'),{code:'ESRCH'})
+  })
+  const view=await (await request(path+'/commands/recheck')).json()
+  assert.deepEqual(view.receipts.map(r=>r.status),['received','artifact_preserved'])
+  assert.equal(board.db.prepare("SELECT count(*) AS n FROM board_events WHERE kind='receipt'").get().n,0)
 })
 
 test('reopening the relay retires legacy self-asserted bindings and their board notifications',async t=>{
@@ -539,6 +610,40 @@ test('SSE routes normal job transitions to the dispatcher with board reads disab
   assert.ok(!store.events(0,alice.clientId).some(e=>e.jobId===unowned.id))
 })
 
+test('a local owner assignment restores a pending legacy approval after dedupe expiry',async t=>{
+  const {server,config,root,alice,bob,send,worker,service}=await fixture(t)
+  const job=await send(alice,'orphan'), finished=await send(alice,'finished-orphan')
+  await worker(job)
+  const store=server.store
+  const {proposalId}=await service.call('connecter_submit_report',{jobId:job.id,runId:store.get(job.id).runId,
+    kind:'plan_proposal',text:'Waiting for approval'})
+  store.change(()=>{
+    store.db.prepare("UPDATE jobs SET doc=json_set(doc,'$.status','completed') WHERE id=?").run(finished.id)
+    store.db.exec("UPDATE jobs SET doc=json_remove(doc,'$.dispatchClientId','$.boardPermissions'); UPDATE dedupe SET at=0")
+  })
+  // main prunes the previous dispatches on the next create.
+  await send(bob,'prune')
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM dedupe WHERE job IN (?,?)').get(job.id,finished.id).n,0)
+  assert.ok(!store.events(0,alice.clientId).some(e=>e.jobId===job.id))
+  assert.ok(!store.events(0,bob.clientId).some(e=>e.jobId===job.id))
+  assert.throws(()=>store.assignLegacyOwner(job.id,'unknown-client'),{code:'CLIENT_UNKNOWN'})
+  assert.throws(()=>store.assignLegacyOwner(finished.id,alice.clientId),{code:'JOB_FINISHED'})
+  const cursor=store.eventWindow().latest
+  await writeFile(join(root,'config.json'),JSON.stringify(config))
+  const out=execFileSync(process.execPath,['bin/connecter-cli.mjs','assign-legacy-owner','--job',job.id,'--client',alice.clientId],
+    {env:{...process.env,AGENT_CONNECTER_HOME:root},encoding:'utf8',windowsHide:true})
+  assert.deepEqual(JSON.parse(out),{jobId:job.id,dispatchClientId:alice.clientId})
+  const stream=await subscribe(t,alice,cursor)
+  const frame=(await stream.frames.next()).value
+  assert.ok(frame.includes(job.id) && frame.includes(proposalId) && frame.includes('awaiting_approval'))
+  stream.stop.abort()
+  assert.deepEqual(store.events(cursor,bob.clientId),[])
+  assert.throws(()=>store.assignLegacyOwner(job.id,bob.clientId),{code:'JOB_OWNERSHIP_CONFLICT'})
+  assert.equal(store.get(job.id).boardPermissions,undefined)
+  await assert.rejects(remote(alice)('/api/jobs/'+job.id+'/board'),{code:'BOARD_SCOPE_DENIED'})
+  assert.equal(store.get(finished.id).dispatchClientId,undefined)
+})
+
 test('LAN preempt pins workspace and sessions at receipt, and rolls back on cleanup conflict or incomplete schema',async t=>{
   const {board,root,alice,send,bind}=await fixture(t,2)
   const job=await send(alice,'preempt')
@@ -554,7 +659,9 @@ test('LAN preempt pins workspace and sessions at receipt, and rolls back on clea
   const row=()=>db.prepare('SELECT state,control_rev,facts FROM workers WHERE worker_id=?').get(workerId)
   const before=row()
   // The final pin conflicts after earlier pins have been inserted in the same entry transaction.
-  db.prepare("INSERT INTO session_pins VALUES ('codex',?,'','cleanup_claim',1)").run(init)
+  db.prepare("INSERT INTO session_pins VALUES ('codex',?,'','cleanup_claim',1,'cleanup-token')").run(init)
+  assert.throws(()=>db.prepare("INSERT INTO session_pins VALUES ('other',?,'','cleanup_claim',1,NULL)").run(init),
+    /CHECK constraint failed/)
   await assert.rejects(submit(),{code:'SESSION_CLEANUP_CLAIMED',status:409})
   assert.deepEqual(row(),before)
   assert.equal(db.prepare('SELECT count(*) AS n FROM session_pins').get().n,1)
@@ -591,7 +698,7 @@ test('LAN preempt pins workspace and sessions at receipt, and rolls back on clea
   assert.deepEqual(await (await submit()).json(),view)
   assert.deepEqual(row(),updated)
   for (const id of ids) {
-    const claim=db.prepare(`INSERT INTO session_pins SELECT 'codex',?,'','cleanup_claim',?
+    const claim=db.prepare(`INSERT INTO session_pins SELECT 'codex',?,'','cleanup_claim',?,'cleanup-token'
       WHERE NOT EXISTS (SELECT 1 FROM session_pins WHERE harness='codex' AND session_id=?)`).run(id,at+1,id)
     assert.equal(claim.changes,0)
   }

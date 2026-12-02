@@ -1,5 +1,6 @@
 import { digest } from './auth.mjs'
 import { fail } from './config.mjs'
+import { createHmac } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { hostname } from 'node:os'
@@ -10,7 +11,11 @@ const allowedStates = new Map([
 ])
 export const boardActions = [...allowedStates.keys()]
 export const lanWorkerId = (jobId, workerId) => 'w_' + digest(jobId + ':' + workerId).slice(0,16)
-export const lanAttemptId = (jobId, attempt) => attempt === null ? null : 'a_' + digest(JSON.stringify([jobId,attempt])).slice(0,32)
+export function boardHandle(key, type, jobId, value) {
+  if (value === null) return null
+  const mac = createHmac('sha256',key).update(type+':').update(JSON.stringify([jobId,value])).digest('hex')
+  return type[0]+'_'+mac.slice(0,32)
+}
 const publicCodes = new Set(['OK','ACTION_UNSUPPORTED','INVALID_STATE','OWNER_OFFLINE','PRESERVATION_CHANGED',
   'PRESERVATION_SCOPE','PRESERVATION_UNVERIFIED','SESSION_CLEANUP_CLAIMED','SESSION_UNVERIFIED','STALE_ATTEMPT',
   'STALE_CONTROL_REV','STOP_UNCONFIRMED','STOP_UNKNOWN','WAKE_UNCONFIRMED','WORKSPACE_PINNED'])
@@ -20,23 +25,23 @@ const commandSelect = `SELECT c.command_id, c.target, c.expected_attempt_id, c.e
   c.caller_worker_id, c.action, c.payload, w.principal, w.tree_id, w.parent_worker_id
   FROM commands c JOIN workers w ON w.worker_id=c.target`
 
-function receipts(db,jobId,commandId,target,attempt) {
-  return {commandId,targetWorkerId:lanWorkerId(jobId,target),expectedAttemptId:lanAttemptId(jobId,attempt),
+function receipts(db,key,jobId,commandId,target,attempt) {
+  return {commandId,targetWorkerId:lanWorkerId(jobId,target),expectedAttemptId:boardHandle(key,'attempt',jobId,attempt),
     receipts:db.prepare(`SELECT n,at,status,code,evidence_ref AS evidenceRef
       FROM command_receipts WHERE command_id=? ORDER BY n`).all(commandId).map(({n,at,status,code,evidenceRef}) => ({
         n,at,status,code:publicCodes.has(code) ? code : null,
-        evidenceRef:evidenceRef === null ? null : 'e_' + digest(JSON.stringify([jobId,evidenceRef])).slice(0,32)
+        evidenceRef:boardHandle(key,'evidence',jobId,evidenceRef)
       }))}
 }
 
-export function commandStatus(db,job,issuer,commandId) {
+export function commandStatus(db,key,job,issuer,commandId,persistOffline=false) {
   const {principal,treeId,callerWorkerId} = job.boardBinding
   const command = db.prepare(commandSelect + ` WHERE c.command_id=? AND c.issuer=? AND w.principal=? AND w.tree_id=?
     AND c.caller_worker_id IS ? AND (? IS NULL OR w.parent_worker_id=?)`)
     .get(commandId,issuer,principal,treeId,callerWorkerId,callerWorkerId,callerWorkerId)
   if (!command) fail('BOARD_COMMAND_NOT_FOUND',404)
   const target = command.target, attempt = command.expected_attempt_id
-  const view = receipts(db,job.id,commandId,target,attempt)
+  const view = receipts(db,key,job.id,commandId,target,attempt)
   if (command.action !== 'preempt' ||
       !['received','owner_claimed','dispatched','acknowledged','stop_confirmed'].includes(view.receipts.at(-1)?.status)) return view
   const worker = db.prepare('SELECT facts,control_rev FROM workers WHERE worker_id=? AND attempt_id=?').get(target,attempt)
@@ -47,6 +52,7 @@ export function commandStatus(db,job,issuer,commandId) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return view
   try { process.kill(pid,0); return view }
   catch (error) { if (error.code !== 'ESRCH') return view }
+  if (!persistOffline) return null // Recheck in a write transaction before recording the transition.
 
   // Match the peer host's board_receipt transition while holding the board write lock.
   const at = Date.now(), n = view.receipts.at(-1).n + 1
@@ -57,7 +63,7 @@ export function commandStatus(db,job,issuer,commandId) {
   db.prepare("INSERT INTO command_receipts(command_id,n,at,status) VALUES (?,?,?,'owner_offline')").run(commandId,n,at)
   db.prepare(`INSERT INTO board_events(tree_id,worker_id,attempt_id,control_rev,at,kind,source_key)
     VALUES (?,?,?,?,?,'receipt',?)`).run(treeId,target,attempt,worker.control_rev,at,'receipt/'+commandId+'/'+n)
-  return receipts(db,job.id,commandId,target,attempt)
+  return receipts(db,key,job.id,commandId,target,attempt)
 }
 
 // Same ingress contract as agent-bridge's boardControl/pinPreempt. The owner may be offline.
@@ -92,7 +98,7 @@ function protectPreempt(db, worker, facts, target, commandId, at) {
 }
 
 // The caller holds BEGIN IMMEDIATE across scope checks, mailbox writes and preempt protection.
-export function submitCommand(db,job,issuer,input) {
+export function submitCommand(db,key,job,issuer,input) {
   const {commandId,targetWorkerId,expectedAttemptId,expectedControlRev,action,payload} = input
   if (!identifier(commandId) || commandId === '.' || commandId === '..' ||
       Object.keys(input).some(key => !commandFields.includes(key))) fail('BOARD_ARGS_INVALID')
@@ -111,10 +117,10 @@ export function submitCommand(db,job,issuer,input) {
     if (existing.caller_worker_id !== callerWorkerId || existing.principal !== principal || existing.tree_id !== treeId ||
         (callerWorkerId !== null && existing.parent_worker_id !== callerWorkerId)) fail('BOARD_COMMAND_NOT_FOUND',404)
     if ((targetWorkerId !== existing.target && targetWorkerId !== lanWorkerId(job.id,existing.target)) ||
-        (expectedAttemptId !== lanAttemptId(job.id,existing.expected_attempt_id) && expectedAttemptId !== existing.expected_attempt_id) ||
+        expectedAttemptId !== boardHandle(key,'attempt',job.id,existing.expected_attempt_id) ||
         expectedControlRev !== existing.expected_control_rev ||
         action !== existing.action || json !== existing.payload) fail('IDEMPOTENCY_CONFLICT',409)
-    return receipts(db,job.id,commandId,existing.target,existing.expected_attempt_id)
+    return receipts(db,key,job.id,commandId,existing.target,existing.expected_attempt_id)
   }
   if (['completed','cancelled','failed'].includes(job.status)) fail('JOB_FINISHED',409)
   if (!json || !identifier(targetWorkerId) || !identifier(expectedAttemptId) ||
@@ -130,7 +136,7 @@ export function submitCommand(db,job,issuer,input) {
     FROM workers WHERE principal=? AND tree_id=? AND worker_id=?`).get(principal,treeId,target)
   if (!worker) fail('BOARD_WORKER_NOT_FOUND',404)
   if (callerWorkerId !== null && worker.parent_worker_id !== callerWorkerId) fail('BOARD_SCOPE_DENIED',403)
-  if (lanAttemptId(job.id,worker.attempt_id) !== expectedAttemptId) fail('STALE_ATTEMPT',409)
+  if (boardHandle(key,'attempt',job.id,worker.attempt_id) !== expectedAttemptId) fail('STALE_ATTEMPT',409)
   if (worker.control_rev !== expectedControlRev) fail('STALE_CONTROL_REV',409)
   const facts = JSON.parse(worker.facts)
   const supported = facts.capabilities?.supportedActions
@@ -155,5 +161,5 @@ export function submitCommand(db,job,issuer,input) {
     VALUES (?,1,?,'received',NULL,NULL)`).run(commandId,at)
   db.prepare(`INSERT INTO board_events(tree_id,worker_id,attempt_id,control_rev,at,kind,source_key)
     VALUES (?,?,?,?,?,'command',?)`).run(treeId,target,worker.attempt_id,expectedControlRev+1,at,'command/'+commandId)
-  return receipts(db,job.id,commandId,target,worker.attempt_id)
+  return receipts(db,key,job.id,commandId,target,worker.attempt_id)
 }

@@ -37,6 +37,8 @@ node bin/connecter-cli.mjs reply --job <jobId> --question <questionId> --message
 
 `sources.json` 是数组，例如 `[{"harness":"antigravity","id":"会话ID","origin":"app"}]`。仅派发计划可省略 `--sources`。预览返回来源清单、各源字节数与哈希、替换次数、冻结 gzip 路径及其 SHA-256。重试时沿用相同预览、目标和幂等键，服务端按客户端保留 24 小时。新任务使用新键。
 
+从旧版本升级后，若未结束的作业因派发记录过期而收不到审批通知，可在服务端本机执行 `node bin/connecter-cli.mjs assign-legacy-owner --job <jobId> --client <clientId>`。使用目标客户端配对时取得的 `clientId`。该命令向其补发作业当前状态，后续通知也发给该客户端。
+
 目标 harness 可以是 `codex`、`claude-code`、`antigravity`。续接时使用 `--session ID`，同一活动会话只接受一个作业。不同会话并行。模型、推理强度可通过 `--model`、`--effort` 指定，具体支持取决于该 harness 的命令。Antigravity 默认走桌面 App，显式 `--antigravity-mode cli` 使用 CLI。
 
 工作会话收到本地 `PROMPT.md` 的短指针，用真实会话 ID 和 PID 注册并提交计划。审批使用当前提案 ID，可批准、要求修订或取消。修订后的提案有新 ID 和递增版本。执行中可以提交问题并按该问题 ID 请求回复。工作会话确认决定序号后继续。对于仍存活且无法注入的会话，`needs_resume` 表示应回到原会话，读取该作业的指针并确认待处理决定。

@@ -9,6 +9,7 @@ import { updateClient } from '../src/client/updater.mjs'
 
 const [command,...argv] = process.argv.slice(2)
 const help = `connecter-cli pair | revoke NAME | link URL --code CODE [--name NAME]
+connecter-cli assign-legacy-owner --job UUID --client UUID
 connecter-cli targets | local-sessions [--harness HARNESS] [--active-only] | remote-sessions [--harness HARNESS] [--active-only] | jobs | report --job UUID
 connecter-cli remote-read --harness HARNESS --session ID [--origin app|cli] [--file PATH] [--offset N] [--limit N] [--out FILE] [--include-thinking] [--include-history] [--no-memories]
 connecter-cli pack --plan FILE [--sources FILE] [--include-thinking] [--include-history]
@@ -19,20 +20,24 @@ connecter-cli wait-decision --job UUID [--run UUID] [--once]
 connecter-cli update`
 async function main() {
   if (!command || ['help','--help','-h'].includes(command)) return help
-  const strings = ['name','code','job','run','plan','sources','bundle','harness','project','key','session','model',
+  const strings = ['name','code','job','client','run','plan','sources','bundle','harness','project','key','session','model',
     'effort','antigravity-mode','proposal','question','message','origin','file','offset','limit','out']
   const {values:v,positionals} = parseArgs({args:argv,allowPositionals:true,options:{
     ...Object.fromEntries(strings.map(k=>[k,{type:'string'}])),
     ...Object.fromEntries(['once','include-thinking','include-history','no-memories','active-only'].map(k=>[k,{type:'boolean'}]))}})
   if (command==='link') return link(positionals[0],v.code,v.name)
   const config=await loadConfig()
-  if (command==='pair' || command==='revoke') {
+  if (['pair','revoke','assign-legacy-owner'].includes(command)) {
     if (config.mode==='client') throw Error('Server mode required')
     const {Store} = await import('../src/store.mjs')
     const {pairingCode,revoke} = await import('../src/auth.mjs')
     const store = new Store(config.dataDir)
     try {
       if (command==='pair') return pairingCode(store.db)
+      if (command==='assign-legacy-owner') {
+        if (!v.job || !v.client) throw Error('--job and --client are required')
+        return store.change(()=>store.assignLegacyOwner(v.job,v.client))
+      }
       if (!positionals[0]) throw Error('Client name required')
       return {revoked:revoke(store.db,positionals[0])}
     } finally {store.db.close()}

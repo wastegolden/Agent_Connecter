@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -19,6 +19,7 @@ export class Store extends EventEmitter {
       PRAGMA journal_mode=WAL;
       PRAGMA cache_size=-1024;
       CREATE TABLE IF NOT EXISTS identity(id INTEGER PRIMARY KEY, machine TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS board_handle_key(id INTEGER PRIMARY KEY, key BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS pairing(id INTEGER PRIMARY KEY, hash TEXT, expires INTEGER, attempts INTEGER);
       CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, name TEXT, hash TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, doc TEXT NOT NULL, workerHash TEXT NOT NULL);
@@ -49,6 +50,23 @@ export class Store extends EventEmitter {
   }
 
   jobs() { return this.db.prepare('SELECT doc FROM jobs ORDER BY rowid DESC').all().map(r => JSON.parse(r.doc)) }
+
+  boardHandleKey() {
+    this.db.prepare('INSERT OR IGNORE INTO board_handle_key VALUES (1,?)').run(randomBytes(32))
+    return this.db.prepare('SELECT key FROM board_handle_key WHERE id=1').get().key
+  }
+
+  assignLegacyOwner(id, clientId) {
+    const job = this.get(id)
+    if (terminal.includes(job.status)) fail('JOB_FINISHED',409)
+    if (job.dispatchClientId != null || job.boardPermissions != null ||
+        this.db.prepare('SELECT 1 FROM dedupe WHERE job=?').get(id)) fail('JOB_OWNERSHIP_CONFLICT',409)
+    if (!this.db.prepare('SELECT 1 FROM clients WHERE id=?').get(clientId)) fail('CLIENT_UNKNOWN',404)
+    job.dispatchClientId = clientId
+    // Publish the current proposal/question even if its original event has expired.
+    this.save(job)
+    return {jobId:id,dispatchClientId:clientId}
+  }
 
   existing(client, key, signature) {
     const hit = this.db.prepare('SELECT * FROM dedupe WHERE client=? AND key=? AND at>?').get(client, key, Date.now()-day)

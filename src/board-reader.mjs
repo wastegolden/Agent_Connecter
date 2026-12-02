@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { digest } from './auth.mjs'
 import { fail } from './config.mjs'
-import { submitCommand, commandStatus, lanWorkerId, lanAttemptId, boardActions } from './board-writer.mjs'
+import { submitCommand, commandStatus, lanWorkerId, boardHandle, boardActions } from './board-writer.mjs'
 
 // The producer permits arbitrary JSON in facts. Only host vocabulary and typed
 // counters/timestamps may cross the LAN, even inside otherwise public fields.
@@ -15,7 +15,7 @@ const parkReasons = new Set(['awaiting_input', 'awaiting_approval', 'waiting_for
 const integer = value => Number.isSafeInteger(value) ? value : null
 const proofTitle = job => 'connecter-board-' + digest(JSON.stringify([job.id,job.runId]))
 
-export function openBoardReader({boardStateDir}) {
+export function openBoardReader({boardStateDir}, handleKey) {
   const file = join(boardStateDir, 'board.sqlite')
   const writableFile = pathToFileURL(file).href + '?mode=rw'
   function transaction(query, {write=false, requireV2=false} = {}) {
@@ -78,7 +78,7 @@ export function openBoardReader({boardStateDir}) {
           if (hostAt !== null && (lastHostEventAt === null || hostAt > lastHostEventAt)) lastHostEventAt = hostAt
           workers.push({
             id:lanWorkerId(job.id,row.worker_id),
-            ...(steer ? {attemptId:lanAttemptId(job.id,row.attempt_id), controlRev:row.control_rev,
+            ...(steer ? {attemptId:boardHandle(handleKey,'attempt',job.id,row.attempt_id), controlRev:row.control_rev,
               supportedActions:boardActions.filter(action => row.worker_id !== callerWorkerId &&
                 Array.isArray(facts.capabilities?.supportedActions) && facts.capabilities.supportedActions.includes(action))} : {}),
             harness:['codex','claude-code','antigravity','dsh'].includes(row.harness) ? row.harness : 'unknown',
@@ -101,11 +101,12 @@ export function openBoardReader({boardStateDir}) {
     },
 
     submitCommand(job,client,input) {
-      return transaction(db => submitCommand(db,job,client,input), {write:true, requireV2:true})
+      return transaction(db => submitCommand(db,handleKey,job,client,input), {write:true, requireV2:true})
     },
 
     commandStatus(job,client,commandId) {
-      return transaction(db => commandStatus(db,job,client,commandId), {write:true, requireV2:true})
+      const view = transaction(db => commandStatus(db,handleKey,job,client,commandId), {requireV2:true})
+      return view ?? transaction(db => commandStatus(db,handleKey,job,client,commandId,true), {write:true, requireV2:true})
     },
 
     // board_events inherits its principal from the globally unique worker_id.
