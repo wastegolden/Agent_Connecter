@@ -43,6 +43,13 @@ export async function startServer(config, launcherFactory = createLauncher) {
     if (board && boardBinding && dispatchClientId === client && boardPermissions?.readBoard === true) job.boardAvailable = true
     return job
   }
+  function boardJob(jobId, client, permission) {
+    const job = store.get(jobId)
+    if (job.dispatchClientId !== client || job.boardPermissions?.[permission] !== true) fail('BOARD_SCOPE_DENIED',403)
+    if (!job.boardBinding) fail('BOARD_NOT_BOUND',404)
+    if (!board) fail('BOARD_UNAVAILABLE',503)
+    return job
+  }
   function syncBoard() {
     let changes
     try { changes = board.readBoardChanges(store.boardBindings()) }
@@ -319,14 +326,23 @@ export async function startServer(config, launcherFactory = createLauncher) {
       res.on('close',()=>{clearInterval(poll);store.off('changed',deliver)})
       return deliver()
     }
-    const match = /^\/api\/jobs\/([^/]+)(\/respond|\/board)?$/.exec(path)
-    if (match && get && match[2] === '/board') {
-      const job = store.get(match[1])
-      if (job.dispatchClientId !== client || job.boardPermissions?.readBoard !== true) fail('BOARD_SCOPE_DENIED',403)
-      if (!job.boardBinding) fail('BOARD_NOT_BOUND',404)
-      if (!board) fail('BOARD_UNAVAILABLE',503)
+    const boardRoute = /^\/api\/jobs\/([^/]+)\/board(\/commands(?:\/([^/]+))?)?$/.exec(path)
+    if (boardRoute && (get && (!boardRoute[2] || boardRoute[3]) || post && boardRoute[2] === '/commands')) {
+      const job = boardJob(boardRoute[1],client,post ? 'steerBoard' : 'readBoard')
+      if (post) {
+        const input = await body(req)
+        // Local registration can replace the binding while an upload is in progress.
+        const current = boardJob(job.id,client,'steerBoard')
+        return json(res,board.submitCommand(current,client,input),202)
+      }
+      if (boardRoute[3]) {
+        let commandId
+        try { commandId = decodeURIComponent(boardRoute[3]) } catch { fail('BOARD_ARGS_INVALID') }
+        return json(res,board.commandStatus(job,client,commandId))
+      }
       return json(res,board.readJobBoard(job))
     }
+    const match = /^\/api\/jobs\/([^/]+)(\/respond)?$/.exec(path)
     if (match && get && !match[2]) {
       const history = store.history(match[1])
       history.job = publicJob(history.job, client)

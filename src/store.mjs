@@ -55,7 +55,7 @@ export class Store extends EventEmitter {
   create(job, workerHash, client, key, signature) {
     this.sessionFree(job.targetSessionId, job.id)
     job.dispatchClientId = client
-    job.boardPermissions = {readBoard:true, steerBoard:false}
+    job.boardPermissions = {readBoard:true, steerBoard:true, ...job.boardPermissions}
     this.db.prepare('INSERT INTO jobs VALUES (?,?,?)').run(job.id, JSON.stringify(job), workerHash)
     this.db.prepare('DELETE FROM dedupe WHERE at<=?').run(Date.now()-day)
     this.db.prepare('INSERT INTO dedupe VALUES (?,?,?,?,?)').run(client, key, signature, job.id, Date.now())
@@ -181,9 +181,9 @@ export class Store extends EventEmitter {
 
   boardBindings() {
     return this.db.prepare(`SELECT id AS jobId, doc ->> '$.boardBinding.principal' AS principal,
-      doc ->> '$.boardBinding.treeId' AS treeId, doc ->> '$.boardSeq' AS afterSeq FROM jobs
-      WHERE json_type(doc,'$.boardBinding')='object' AND json_type(doc,'$.boardPermissions.readBoard')='true'
-      AND doc ->> '$.status' NOT IN ('completed','cancelled','failed')`).all()
+      doc ->> '$.boardBinding.treeId' AS treeId, doc ->> '$.boardSeq' AS afterSeq,
+      (doc ->> '$.status') IN ('completed','cancelled','failed') AS finished FROM jobs
+      WHERE json_type(doc,'$.boardBinding')='object' AND json_type(doc,'$.boardPermissions.readBoard')='true'`).all()
   }
 
   eventWindow() {

@@ -24,6 +24,12 @@ const clientTools = [
   ['jobs','List jobs and their current status.'],
   ['get_report','Read a job, its reports and decision history.',{jobId:str},['jobId']],
   ['board_status','Read the current worker board for a dispatched job.',{jobId:str},['jobId']],
+  ['board_command','Submit a worker command using the attempt and revision from the current board. Reuse the command ID on retry.',{
+    jobId:str,commandId:str,targetWorkerId:str,expectedControlRev:{type:'integer',minimum:0},expectedAttemptId:str,
+    action:{enum:['queued','hold','preempt','wake']},payload:{type:'object',properties:{text:str},additionalProperties:false,
+      description:'For queued, supply text (1–8192 UTF-8 bytes). For other actions, supply an empty object.'}
+  },['jobId','commandId','targetWorkerId','expectedControlRev','expectedAttemptId','action','payload']],
+  ['board_command_status','Read ordered receipts for a submitted board command.',{jobId:str,commandId:str},['jobId','commandId']],
   ['respond','Respond to the current proposal or question using its exact ID.',{
     jobId:str,action:{enum:['approve','revise','reply','cancel']},proposalId:str,questionId:str,message:str},['jobId','action']]
 ]
@@ -73,6 +79,12 @@ export function toolService(config) {
     const path = '/api/jobs/'+encodeURIComponent(jobId)
     if (key==='get_report') return (await request(path)).json()
     if (key==='board_status') return (await request(path+'/board')).json()
+    if (key==='board_command_status') {
+      if (typeof args.commandId!=='string' || !args.commandId) fail('BOARD_ARGS_INVALID')
+      return (await request(path+'/board/commands/'+encodeURIComponent(args.commandId))).json()
+    }
+    if (key==='board_command') return (await request(path+'/board/commands',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(decision)})).json()
     return (await request(path+'/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(decision)})).json()
   }
   return {tools,call}

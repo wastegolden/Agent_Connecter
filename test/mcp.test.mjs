@@ -40,7 +40,7 @@ test('CLI pairing and three MCP roles over actual stdio, including tools dispatc
   assert.match(pin,/^\d{6}$/)
   const paired=JSON.parse(await run('cli',['link',url,'--code',pin,'--name','cli-test']))
   assert.equal(paired.serverUrl,url)
-  for (const [mode,count] of [['client',10],['server',4],['both',14]]){
+  for (const [mode,count] of [['client',12],['server',4],['both',16]]){
     await setMode(mode)
     const replies=await stdio('{broken',rpc(0,'initialize',{protocolVersion:'2025-06-18'}),
       {jsonrpc:'2.0',method:'notifications/initialized'},rpc(1,'tools/list'))
@@ -50,6 +50,8 @@ test('CLI pairing and three MCP roles over actual stdio, including tools dispatc
     assert.equal(replies[2].result.tools.length,count)
     const names=replies[2].result.tools.map(t=>t.name)
     assert.equal(names.includes('connecter_dispatch'),mode!=='server')
+    assert.equal(names.includes('connecter_board_command'),mode!=='server')
+    assert.equal(names.includes('connecter_board_command_status'),mode!=='server')
     assert.equal(names.includes('connecter_ack_decision'),mode!=='client')
     if(mode==='client') {
       const [denied]=await stdio(rpc(1,'tools/call',{name:'connecter_job_context',arguments:{}}))
