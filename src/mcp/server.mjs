@@ -23,12 +23,15 @@ const clientTools = [
     reasoningEffort:str,antigravityMode:{enum:['app','cli']}},['targetHarness','targetProject','bundleHash','idempotencyKey']],
   ['jobs','List jobs and their current status.'],
   ['get_report','Read a job, its reports and decision history.',{jobId:str},['jobId']],
+  ['board_status','Read the current worker board for a dispatched job.',{jobId:str},['jobId']],
   ['respond','Respond to the current proposal or question using its exact ID.',{
     jobId:str,action:{enum:['approve','revise','reply','cancel']},proposalId:str,questionId:str,message:str},['jobId','action']]
 ]
 const serverTools = [
   ['job_context','Register the actual harness session and CLI PID. Return local plan and context paths.',{
-    ...job,harnessSessionId:str,pid:{type:'integer',minimum:1}},[...jobFields,'harnessSessionId','pid']],
+    ...job,harnessSessionId:str,pid:{type:'integer',minimum:1},
+    boardBinding:{type:'object',properties:{principal:{type:'string',minLength:1},treeId:{type:'string',minLength:1}},
+      required:['principal','treeId'],additionalProperties:false}},[...jobFields,'harnessSessionId','pid']],
   ['submit_report','Submit plan, progress, question or final evidence as Markdown.',{
     ...job,kind:{enum:['plan_proposal','progress','needs_input','completed','failed']},text:str},[...jobFields,'kind','text']],
   ['wait_decision','Wait up to 55 seconds for a pending decision.',{...job,seconds:{type:'number',minimum:0,maximum:55}},jobFields],
@@ -69,6 +72,7 @@ export function toolService(config) {
     if (!jobId) fail('JOB_ID_REQUIRED')
     const path = '/api/jobs/'+encodeURIComponent(jobId)
     if (key==='get_report') return (await request(path)).json()
+    if (key==='board_status') return (await request(path+'/board')).json()
     return (await request(path+'/respond',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(decision)})).json()
   }
   return {tools,call}

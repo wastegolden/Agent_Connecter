@@ -7,9 +7,7 @@ import { once } from 'node:events'
 import { Store } from '../store.mjs'
 import { clientAuth, pair, digest, machineId, secret, matches } from '../auth.mjs'
 import { harnesses, protocolVersion, pluginVersion, fail, targets, workerFile } from '../config.mjs'
-import { extractSession, listSessions, unpackBundle } from '../packer/index.mjs'
 import { createLauncher } from '../launcher/index.mjs'
-import { createUpdate } from './updater.mjs'
 
 async function body(req) {
   let bytes = 0
@@ -26,12 +24,12 @@ function json(res, data, status = 200) {
   res.writeHead(status, {'Content-Type':'application/json', 'Cache-Control':'no-store'})
   res.end(JSON.stringify(data))
 }
-function publicJob({runId, ...job}) { return job }
 const dashboard = new URL('./dashboard.html', import.meta.url)
 
 export async function startServer(config, launcherFactory = createLauncher) {
   if (!['server','both'].includes(config.mode)) fail('SERVER_MODE_REQUIRED')
   if (config.lanPort && config.lanPort === config.localPort) fail('PORT_CONFLICT')
+  const board = config.boardStateDir && (await import('../board-reader.mjs')).openBoardReader(config)
   const store = new Store(config.dataDir)
   const jobsDir = join(config.dataDir,'jobs')
   await mkdir(jobsDir, {recursive:true})
@@ -40,6 +38,28 @@ export async function startServer(config, launcherFactory = createLauncher) {
   const commands = new Map()
   const waiting = new Map()
   const streams = new Set()
+  let boardPoll, boardSubscribers = 0
+  function publicJob({runId, boardBinding, boardSeq, dispatchClientId, boardPermissions, ...job}, client) {
+    if (board && boardBinding && dispatchClientId === client && boardPermissions?.readBoard === true) job.boardAvailable = true
+    return job
+  }
+  function syncBoard() {
+    let changes
+    try { changes = board.readBoardChanges(store.boardBindings()) }
+    catch (error) {
+      if (['BOARD_UNAVAILABLE','BOARD_SCHEMA_UNSUPPORTED'].includes(error.code)) return
+      throw error
+    }
+    if (!changes.length) return
+    store.change(() => {
+      const checkpoint = store.db.prepare("UPDATE jobs SET doc=json_set(doc,'$.boardSeq',?) WHERE id=?")
+      const at = Date.now()
+      for (const {jobId, seq} of changes) {
+        store.appendEvent({type:'board.changed', jobId, at})
+        checkpoint.run(seq, jobId)
+      }
+    })
+  }
   const sidecar = {
     connected: () => !!sidecarStream && Date.now()-heartbeat < 30000,
     send(command) {
@@ -88,11 +108,12 @@ export async function startServer(config, launcherFactory = createLauncher) {
     const spec = {targetHarness,targetProject,targetSessionId,targetModel,reasoningEffort,antigravityMode,approvalMode,bundleHash}
     const signature = digest(JSON.stringify(spec))
     const existing = store.existing(client,key,signature)
-    if (existing) { req.resume(); return json(res,publicJob(existing)) }
+    if (existing) { req.resume(); return json(res,publicJob(existing, client)) }
     targets(spec,capabilities())
     if (!launcher.available(targetHarness,antigravityMode)) fail('TARGET_HARNESS_UNAVAILABLE',409)
     const job = {id:randomUUID(), runId:randomUUID(), ...spec, status:'queued', createdAt:Date.now()}
     const dir = join(jobsDir,job.id)
+    const {unpackBundle} = await import('../packer/index.mjs')
     await unpackBundle(req,dir,bundleHash)
     const token = secret()
     let persisted = false
@@ -105,15 +126,15 @@ export async function startServer(config, launcherFactory = createLauncher) {
         job.status = 'launching'
         store.save(job)
       })
-      if (prior) return json(res,publicJob(prior))
+      if (prior) return json(res,publicJob(prior, client))
       persisted = true
       await launcher.launch(job,dir)
-      return json(res,publicJob(store.get(job.id)),201)
+      return json(res,publicJob(store.get(job.id), client),201)
     } catch (error) {
       if (persisted) store.change(() => {
         const current = store.get(job.id)
         current.status = 'failed'
-        current.error = error.code || error.message
+        current.error = error.code || 'LAUNCH_FAILED'
         store.save(current)
       })
       throw error
@@ -244,30 +265,52 @@ export async function startServer(config, launcherFactory = createLauncher) {
       const harness = qs.get('harness') || undefined
       const activeOnly = qs.get('activeOnly') === 'true'
       if (harness && !harnesses.includes(harness)) fail('HARNESS_UNKNOWN')
+      const {listSessions} = await import('../packer/index.mjs')
       return json(res, await listSessions({ harness, activeOnly, home: config.sourceHome, tempDir: config.previewDir }))
     }
     if (post && path==='/api/sessions/extract') {
       const input = await body(req)
       if (!harnesses.includes(input.harness)) fail('HARNESS_UNKNOWN')
       if (input.origin !== undefined && !['app', 'cli'].includes(input.origin)) fail('INVALID_ARGUMENTS')
+      const {extractSession} = await import('../packer/index.mjs')
       return json(res, await extractSession({ ...input, home: config.sourceHome, tempDir: config.previewDir }))
     }
-    if (get && path==='/api/jobs') return json(res,store.jobs().map(publicJob))
+    if (get && path==='/api/jobs') return json(res,store.jobs().map(job => publicJob(job, client)))
     if (post && path==='/api/jobs') return dispatch(req,res,client)
     if (get && path==='/api/events') {
       const rawCursor = req.headers['last-event-id']
-      let cursor = rawCursor === 'latest'
-        ? store.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM events').get().id
-        : Number(rawCursor || 0)
+      let cursor = rawCursor === 'latest' ? 0 : Number(rawCursor || 0)
       if (!Number.isSafeInteger(cursor) || cursor < 0) fail('INVALID_CURSOR')
+      if (board) {
+        syncBoard()
+        if (++boardSubscribers === 1) boardPoll = setInterval(() => {
+          try { syncBoard() }
+          catch (error) { console.error('Board poll failed', error.code) }
+        }, 5000)
+        res.on('close', () => { if (--boardSubscribers === 0) clearInterval(boardPoll) })
+      }
+      if (rawCursor === 'latest') cursor = store.eventWindow().latest
       sse(res)
+      let firstDelivery = rawCursor !== 'latest'
       function deliver() {
+        if (closing || res.destroyed) return
         if (!store.db.prepare('SELECT 1 FROM clients WHERE id=?').get(client)) return res.end()
         if (res.writableNeedDrain) return
-        for (const event of store.events(cursor)) {
-          cursor = event.id
-          if (!res.write('id: '+cursor+'\ndata: '+JSON.stringify(event)+'\n\n')) break
+        const {first, latest} = store.eventWindow()
+        if (!firstDelivery && latest <= cursor) return
+        const expired = first !== null ? cursor < first - (firstDelivery ? 0 : 1) : latest > 0 && cursor <= latest
+        firstDelivery = false
+        if (cursor > 0 && expired) {
+          // Announce the gap, then replay every surviving event in this client's scope.
+          cursor = first === null ? latest : first - 1
+          if (!res.write('id: '+cursor+'\nevent: reset_required\ndata: {"reason":"CURSOR_EXPIRED"}\n\n')) return
         }
+        for (const event of store.events(cursor, client)) {
+          cursor = event.id
+          const type = event.type === 'board.changed' ? 'event: board.changed\n' : ''
+          if (!res.write('id: '+cursor+'\n'+type+'data: '+JSON.stringify(event)+'\n\n')) return
+        }
+        cursor = Math.max(cursor, latest)
       }
       // Revocation may be issued by a separate CLI process.
       const poll = setInterval(deliver,5000)
@@ -276,15 +319,22 @@ export async function startServer(config, launcherFactory = createLauncher) {
       res.on('close',()=>{clearInterval(poll);store.off('changed',deliver)})
       return deliver()
     }
-    const match = /^\/api\/jobs\/([^/]+)(\/respond)?$/.exec(path)
+    const match = /^\/api\/jobs\/([^/]+)(\/respond|\/board)?$/.exec(path)
+    if (match && get && match[2] === '/board') {
+      const job = store.get(match[1])
+      if (job.dispatchClientId !== client || job.boardPermissions?.readBoard !== true) fail('BOARD_SCOPE_DENIED',403)
+      if (!job.boardBinding) fail('BOARD_NOT_BOUND',404)
+      if (!board) fail('BOARD_UNAVAILABLE',503)
+      return json(res,board.readJobBoard(job))
+    }
     if (match && get && !match[2]) {
       const history = store.history(match[1])
-      history.job = publicJob(history.job)
+      history.job = publicJob(history.job, client)
       return json(res,history)
     }
-    if (match && post && match[2]) return respond(res,match[1],await body(req))
+    if (match && post && match[2] === '/respond') return respond(res,match[1],await body(req))
     if (get && config.serveUpdates && ['/api/update/manifest','/api/update/bundle'].includes(path)) {
-      update ??= createUpdate(config).catch(error=>{update=undefined;throw error})
+      update ??= import('./updater.mjs').then(({createUpdate})=>createUpdate(config)).catch(error=>{update=undefined;throw error})
       const {manifest,bundlePath} = await update
       if (path.endsWith('manifest')) return json(res,manifest)
       res.writeHead(200,{'Content-Type':'application/gzip'})
@@ -314,6 +364,7 @@ export async function startServer(config, launcherFactory = createLauncher) {
   async function close() {
     if (closing) return
     closing = true
+    clearInterval(boardPoll)
     for (const res of streams) res.end()
     launcher.close()
     await Promise.all([lanServer,localServer].map(s => new Promise(resolve => {

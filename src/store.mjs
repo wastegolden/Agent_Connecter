@@ -54,6 +54,8 @@ export class Store extends EventEmitter {
 
   create(job, workerHash, client, key, signature) {
     this.sessionFree(job.targetSessionId, job.id)
+    job.dispatchClientId = client
+    job.boardPermissions = {readBoard:true, steerBoard:false}
     this.db.prepare('INSERT INTO jobs VALUES (?,?,?)').run(job.id, JSON.stringify(job), workerHash)
     this.db.prepare('DELETE FROM dedupe WHERE at<=?').run(Date.now()-day)
     this.db.prepare('INSERT INTO dedupe VALUES (?,?,?,?,?)').run(client, key, signature, job.id, Date.now())
@@ -65,6 +67,10 @@ export class Store extends EventEmitter {
     const event = {jobId: job.id, status: job.status, at: Date.now()}
     if (job.proposalId) event.proposalId = job.proposalId
     if (job.questionId) event.questionId = job.questionId
+    this.appendEvent(event)
+  }
+
+  appendEvent(event) {
     const id = Number(this.db.prepare('INSERT INTO events(at,doc) VALUES (?,?)').run(event.at, JSON.stringify(event)).lastInsertRowid)
     this.db.prepare('DELETE FROM events WHERE id<=? OR at<=?').run(id-500, event.at-day)
   }
@@ -84,7 +90,7 @@ export class Store extends EventEmitter {
     return result
   }
 
-  register(id, {harnessSessionId,pid}) {
+  register(id, {harnessSessionId,pid,boardBinding}) {
     if (typeof harnessSessionId !== 'string' || !harnessSessionId || harnessSessionId.startsWith('-') ||
         /[;\x00-\x1f\x7f]/.test(harnessSessionId) || !Number.isSafeInteger(pid) || pid < 1) fail('SESSION_ID_AND_PID_REQUIRED')
     const job = this.get(id)
@@ -92,6 +98,12 @@ export class Store extends EventEmitter {
     if ((job.harnessSessionId || job.targetSessionId) && (job.harnessSessionId || job.targetSessionId) !== harnessSessionId)
       fail('SESSION_MISMATCH', 409)
     this.sessionFree(harnessSessionId, id)
+    if (boardBinding !== undefined) {
+      const {principal, treeId} = boardBinding ?? {}
+      if (![principal, treeId].every(v => typeof v === 'string' && v.trim())) fail('INVALID_BOARD_BINDING')
+      if (principal !== job.boardBinding?.principal || treeId !== job.boardBinding?.treeId) delete job.boardSeq
+      job.boardBinding = {principal, treeId}
+    }
     Object.assign(job, {harnessSessionId, pid, heartbeat: Date.now()})
     if (job.status === 'launching') job.status = 'planning'
     this.save(job)
@@ -167,8 +179,23 @@ export class Store extends EventEmitter {
       decisions: this.db.prepare('SELECT seq,doc FROM decisions WHERE job=? ORDER BY seq').all(id).map(r=>({seq:r.seq,...JSON.parse(r.doc)}))}
   }
 
-  events(after) {
-    return this.db.prepare('SELECT id,doc FROM events WHERE id>? AND at>? ORDER BY id').all(after, Date.now()-day)
+  boardBindings() {
+    return this.db.prepare(`SELECT id AS jobId, doc ->> '$.boardBinding.principal' AS principal,
+      doc ->> '$.boardBinding.treeId' AS treeId, doc ->> '$.boardSeq' AS afterSeq FROM jobs
+      WHERE json_type(doc,'$.boardBinding')='object' AND json_type(doc,'$.boardPermissions.readBoard')='true'
+      AND doc ->> '$.status' NOT IN ('completed','cancelled','failed')`).all()
+  }
+
+  eventWindow() {
+    return this.db.prepare('SELECT min(CASE WHEN at>? THEN id END) AS first, coalesce(max(id),0) AS latest FROM events')
+      .get(Date.now()-day)
+  }
+
+  events(after, client) {
+    const scope = client === undefined ? '' : `JOIN jobs j ON j.id=e.doc ->> '$.jobId'
+      AND j.doc ->> '$.dispatchClientId'=? AND json_type(j.doc,'$.boardPermissions.readBoard')='true'`
+    return this.db.prepare(`SELECT e.id,e.doc FROM events e ${scope} WHERE e.id>? AND e.at>? ORDER BY e.id`)
+      .all(...(client === undefined ? [] : [client]), after, Date.now()-day)
       .map(r=>({id:r.id,...JSON.parse(r.doc)}))
   }
 }

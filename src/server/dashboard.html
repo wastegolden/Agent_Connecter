@@ -13,20 +13,47 @@ textarea{width:100%}#detail{margin-top:1.5rem;padding:1.5rem;background:white;bo
 <label for="token">Bearer token</label><input id="token" type="password" autocomplete="off" required> <button>Connect</button></form>
 <section id="jobs" hidden><h1>Jobs</h1><label for="list">Select job</label><select id="list"></select>
 <article id="detail" hidden><h2 id="title"></h2><small id="state"></small><section id="reports"></section>
+<section id="workers" hidden><h3>Workers</h3><div id="worker-list"></div></section>
 <form id="decide" hidden><label for="note">Decision message</label><textarea rows="3" id="note"></textarea><div id="actions"></div></form></article></section>
 <p id="status" role="status"></p></main>
 <script type="module">
 const el=id=>document.getElementById(id)
-let bearer='',cursor=0,selected,revision=0,timer
+let bearer='',cursor=0,selected,revision=0,boardRevision=0,timer
 async function api(path,options={}){
   const r=await fetch(path,{...options,redirect:'error',headers:{Authorization:'Bearer '+bearer,...options.headers}})
   if(!r.ok)throw Error((await r.json()).error || String(r.status))
   return r
 }
 const line=(tag,value)=>{const e=document.createElement(tag);e.textContent=value;return e}
+async function showWorkers(){
+  const job=selected, rev=++boardRevision
+  if(!job?.boardAvailable)return
+  let items
+  try{
+    const board=await(await api('/api/jobs/'+encodeURIComponent(job.id)+'/board')).json()
+    items=board.workers.map(w=>{
+      const entry=document.createElement('div')
+      entry.append(line('strong',w.harness+' · '+w.id),line('p',[w.state,w.parkedReason,
+        w.lastVerifiableStep?.kind,w.pendingCommandCount ? w.pendingCommandCount+' pending commands' : ''].filter(Boolean).join(' · ')))
+      if(w.workspace){
+        const ws=w.workspace
+        entry.append(line('p','Committed '+(ws.committedCount??'—')+' · Staged '+(ws.stagedCount??'—')+
+          ' · Unstaged '+(ws.unstagedCount??'—')+' · Untracked '+(ws.untrackedCount??'—')+
+          (ws.sharedCwdUnknownAuthor?' · Changes may have multiple authors':'')))
+      }
+      if(w.missingEvidence.length)entry.append(line('small','Missing evidence: '+w.missingEvidence.join(', ')))
+      return entry
+    })
+    if(!items.length)items=[line('p','No workers yet.')]
+  }catch(e){items=[line('p',e.message)]}
+  if(job!==selected || rev!==boardRevision)return
+  el('worker-list').replaceChildren(...items)
+  el('workers').hidden=false
+}
 async function show(){
   const rev=++revision,id=el('list').value
   selected=undefined;el('decide').hidden=true;el('detail').hidden=!id
+  el('workers').hidden=true
   if(!id)return
   const {job,reports,decisions}=await(await api('/api/jobs/'+encodeURIComponent(id))).json()
   if(rev!==revision)return
@@ -39,6 +66,7 @@ async function show(){
   el('actions').replaceChildren(...(job.questionId?['reply','cancel']:['approve','revise','cancel']).map(action=>{
     const b=line('button',action);b.value=action;return b
   }))
+  await showWorkers()
 }
 async function refresh(){
   const jobs=await(await api('/api/jobs')).json(),old=el('list').value
@@ -59,7 +87,14 @@ async function subscribe(){
         while((pos=buffer.indexOf('\n\n'))>=0){
           const frame=buffer.slice(0,pos);buffer=buffer.slice(pos+2)
           const id=frame.match(/^id: (\d+)/m)
-          if(id){cursor=Number(id[1]);clearTimeout(timer);timer=setTimeout(()=>refresh().catch(error),80)}
+          if(id)cursor=Number(id[1])
+          if(frame.includes('event: board.changed\n')){
+            const data=JSON.parse(frame.match(/^data: (.+)$/m)[1])
+            if(data.jobId===selected?.id)showWorkers().catch(error)
+          }else if(id || frame.includes('event: reset_required\n')){
+            if(!id)cursor=0
+            clearTimeout(timer);timer=setTimeout(()=>refresh().catch(error),80)
+          }
         }
       }
     }catch(e){error(e);if(e.message==='UNAUTHORIZED'){bearer='';el('jobs').hidden=true;el('login').hidden=false;return}}
@@ -67,7 +102,7 @@ async function subscribe(){
   }
 }
 el('login').onsubmit=async e=>{
-  e.preventDefault();bearer=el('token').value.trim()
+  e.preventDefault();bearer=el('token').value.trim();cursor=0
   try{await refresh();el('token').value='';el('login').hidden=true;el('jobs').hidden=false;subscribe()}catch(e){error(e)}
 }
 el('list').onchange=()=>show().catch(error)
