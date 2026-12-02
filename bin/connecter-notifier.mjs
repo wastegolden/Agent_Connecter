@@ -9,7 +9,7 @@ for (;;) {
     const res=await request('/api/events',{headers:{'Last-Event-ID':String(cursor)}})
     for await (const event of events(res)) {
       if (['awaiting_approval','needs_input','needs_resume','completed','failed'].includes(event.status)) await notify(event)
-      cursor=event.id
+      if (Number.isSafeInteger(event.id) && event.id >= 0) cursor=event.id
     }
   } catch (error) {
     console.error(error.message)

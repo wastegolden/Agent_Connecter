@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { hostname, tmpdir } from 'node:os'
+import { PassThrough } from 'node:stream'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { digest, pairingCode, pair } from '../src/auth.mjs'
+import { digest, pairingCode, pair, revoke } from '../src/auth.mjs'
 import { openBoardReader } from '../src/board-reader.mjs'
-import { dispatch, remote } from '../src/client/http.mjs'
+import { dispatch, events, remote, workerRequest } from '../src/client/http.mjs'
 import { toolService } from '../src/mcp/server.mjs'
 import { packPreview } from '../src/packer/index.mjs'
 import { startServer } from '../src/server/http.mjs'
+import { Store } from '../src/store.mjs'
 
 const binding = {principal:'private-principal', treeId:'private-tree'}
 const workerId = 'private-worker'
@@ -47,13 +50,17 @@ function producer(dir,version=1) {
     CREATE TABLE command_receipts(command_id TEXT NOT NULL REFERENCES commands(command_id), n INTEGER NOT NULL CHECK(n>=1),
       at INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('received','owner_claimed','dispatched','queued_for_boundary',
         'acknowledged','stop_confirmed','artifact_preserved','unsupported','owner_offline','unknown')),
-      code TEXT, evidence_ref TEXT, PRIMARY KEY(command_id,n)) STRICT`)
+      code TEXT, evidence_ref TEXT, PRIMARY KEY(command_id,n)) STRICT;
+    CREATE TABLE session_pins(harness TEXT NOT NULL, session_id TEXT NOT NULL, holder TEXT NOT NULL,
+      reason TEXT NOT NULL CHECK(reason IN ('parked','dirty_workspace','cleanup_claim','cleaned')),
+      at INTEGER NOT NULL, CHECK((holder='') = (reason IN ('cleanup_claim','cleaned'))),
+      PRIMARY KEY(harness,session_id,holder,reason)) STRICT`)
   return {
     db,
-    worker(id=workerId, scope=binding, observation=facts) {
+    worker(id=workerId, scope=binding, observation=facts, parent=null) {
       db.prepare(`INSERT INTO workers(worker_id,tree_id,root_task,principal,owner,harness,attempt_id,control_rev,
-        state,as_of,last_host_event_at,facts) VALUES (?,?,'root',?,'owner','codex','attempt-1',0,'running',130,125,?)`)
-        .run(id,scope.treeId,scope.principal,JSON.stringify(observation))
+        state,as_of,last_host_event_at,facts,parent_worker_id) VALUES (?,?,'root',?,'owner','codex','attempt-1',0,'running',130,125,?,?)`)
+        .run(id,scope.treeId,scope.principal,JSON.stringify(observation),parent)
     },
     event(id=workerId, tree=binding.treeId) {
       db.prepare('INSERT INTO board_events(tree_id,worker_id,control_rev,at,kind,source_key) VALUES (?,?,0,126,?,?)')
@@ -81,7 +88,21 @@ async function fixture(t,version) {
   const service=toolService(config)
   const worker=(job,scope)=>service.call('connecter_job_context',{jobId:job.id,runId:server.store.get(job.id).runId,
     harnessSessionId:job.id,pid:process.pid,boardBinding:scope})
-  return {board,server,config,alice,bob,send,service,worker,root}
+  let peerSequence=0
+  async function peerRecord(title,{principal,treeId,callerWorkerId=null}) {
+    const peerJobId='peer-'+Date.now()+'-'+(++peerSequence).toString(16).padStart(8,'0')
+    const dir=join(root,'jobs',peerJobId)
+    await mkdir(dir,{recursive:true})
+    const chain=callerWorkerId ? ['antigravity','codex','claude-code'] : ['codex','claude-code']
+    await writeFile(join(dir,'job.json'),JSON.stringify({jobId:peerJobId,title,chain,
+      boardBinding:{principal,treeId,parentWorkerId:callerWorkerId,workerId:peerJobId,owner:callerWorkerId?'delegate-owner':treeId}}))
+    return peerJobId
+  }
+  async function bind(job,scope) {
+    const {boardProofTitle}=await worker(job)
+    return worker(job,{...scope,peerJobId:await peerRecord(boardProofTitle,scope)})
+  }
+  return {board,server,config,alice,bob,send,service,worker,bind,peerRecord,root}
 }
 
 async function subscribe(t,creds,cursor) {
@@ -105,7 +126,7 @@ async function subscribe(t,creds,cursor) {
 }
 
 test('scoped board snapshot and MCP tool during planning and execution without progress reports',async t=>{
-  const {board,server,config,alice,bob,send,service,worker,root}=await fixture(t)
+  const {board,server,config,alice,bob,send,service,worker,bind,root}=await fixture(t)
   const oldHome=process.env.AGENT_CONNECTER_HOME
   process.env.AGENT_CONNECTER_HOME=root
   t.after(()=>{if(oldHome===undefined)delete process.env.AGENT_CONNECTER_HOME;else process.env.AGENT_CONNECTER_HOME=oldHome})
@@ -119,7 +140,7 @@ test('scoped board snapshot and MCP tool during planning and execution without p
   await denied(bob,'BOARD_SCOPE_DENIED',403)
   for(const invalid of [null,{principal:'  ',treeId:'x'},{principal:'p',treeId:3}])
     await assert.rejects(worker(job,invalid),{code:'INVALID_BOARD_BINDING'})
-  await worker(job,binding)
+  await bind(job,binding)
   await worker(job) // re-registering without a binding preserves it
   const replayed=await send(alice,'snapshot')
   assert.equal(replayed.id,job.id)
@@ -159,7 +180,7 @@ test('scoped board snapshot and MCP tool during planning and execution without p
 })
 
 test('Board v2 submits scoped commands over LAN and MCP, replays receipts and signals owner updates',async t=>{
-  const {board,server,alice,bob,send,worker,service,root}=await fixture(t,2)
+  const {board,server,alice,bob,send,bind,service,root}=await fixture(t,2)
   const {db}=board
   const oldHome=process.env.AGENT_CONNECTER_HOME
   process.env.AGENT_CONNECTER_HOME=root
@@ -173,11 +194,14 @@ test('Board v2 submits scoped commands over LAN and MCP, replays receipts and si
     action:'queued',payload:{text:'First instruction'}}
   await assert.rejects(post(alice,initial),{status:404,code:'BOARD_NOT_BOUND'})
   await assert.rejects(remote(alice)(statusPath),{status:404,code:'BOARD_NOT_BOUND'})
-  await worker(job,binding)
-  await worker(other,{...binding,principal:'other'})
+  await bind(job,binding)
+  await bind(other,{...binding,principal:'other'})
   board.worker(workerId,binding,{...facts,pendingCommands:null,capabilities:{supportedActions:['queued','wake','hold']}})
   board.worker('foreign',{...binding,principal:'other'})
   const [target]=(await service.call('connecter_board_status',{jobId:job.id})).workers
+  const [otherTarget]=(await (await remote(bob)('/api/jobs/'+other.id+'/board')).json()).workers
+  assert.match(target.attemptId,/^a_[0-9a-f]{32}$/)
+  assert.notEqual(otherTarget.attemptId,target.attemptId)
   const input={...initial,targetWorkerId:target.id,expectedAttemptId:target.attemptId,expectedControlRev:target.controlRev}
   assert.equal((await fetch(alice.serverUrl+path,{method:'POST',body:'{}'})).status,401)
   await assert.rejects(post(bob,input),{status:403,code:'BOARD_SCOPE_DENIED'})
@@ -188,8 +212,9 @@ test('Board v2 submits scoped commands over LAN and MCP, replays receipts and si
     [{targetWorkerId:'foreign'},'BOARD_WORKER_NOT_FOUND',404],
     [{targetWorkerId:'w_0000000000000000'},'BOARD_WORKER_NOT_FOUND',404],
     [{expectedAttemptId:'old',expectedControlRev:19},'STALE_ATTEMPT',409],
+    [{expectedAttemptId:otherTarget.attemptId},'STALE_ATTEMPT',409],
+    [{expectedAttemptId:'attempt-1'},'STALE_ATTEMPT',409],
     [{expectedControlRev:19},'STALE_CONTROL_REV',409],
-    [{action:'preempt',payload:{}},'ACTION_UNSUPPORTED',409],
     [{action:'wake',payload:{}},'INVALID_STATE',409],
     [{expectedControlRev:-1},'BOARD_ARGS_INVALID',400],
     [{payload:{text:'😀'.repeat(2049)}},'BOARD_ARGS_INVALID',400],
@@ -242,7 +267,7 @@ test('Board v2 submits scoped commands over LAN and MCP, replays receipts and si
   db.exec('BEGIN IMMEDIATE')
   db.prepare("INSERT INTO command_receipts VALUES (?,2,?,'acknowledged','OK','host/7')").run(commandId,at+1)
   db.prepare("INSERT INTO board_events(tree_id,worker_id,attempt_id,control_rev,at,kind,source_key) VALUES (?,?,?,1,?,'receipt',?)")
-    .run(binding.treeId,workerId,target.attemptId,at+1,'receipt/'+commandId+'/2')
+    .run(binding.treeId,workerId,row.expected_attempt_id,at+1,'receipt/'+commandId+'/2')
   db.exec('COMMIT')
   const frame=(await live.frames.next()).value
   assert.match(frame,/event: board.changed/)
@@ -251,9 +276,17 @@ test('Board v2 submits scoped commands over LAN and MCP, replays receipts and si
   live.stop.abort()
   const status=await getStatus()
   assert.deepEqual(status,{...received,receipts:[...received.receipts,
-    {n:2,at:at+1,status:'acknowledged',code:'OK',evidenceRef:'host/7'}]})
+    {n:2,at:at+1,status:'acknowledged',code:'OK',evidenceRef:status.receipts.at(-1).evidenceRef}]})
+  assert.match(status.receipts.at(-1).evidenceRef,/^e_[0-9a-f]{32}$/)
   assert.deepEqual(await (await remote(alice)(statusPath)).json(),status)
-  assert.deepEqual(await (await post(alice,input)).json(),status)
+  for (const phase of ['completed','cancelled','failed']) {
+    server.store.change(()=>server.store.save({...server.store.get(job.id),status:phase}))
+    assert.deepEqual(await (await post(alice,input)).json(),status)
+    assert.deepEqual(await getStatus(),status)
+    await assert.rejects(post(alice,{...input,commandId:'new-'+phase,expectedAttemptId:current.attemptId,
+      expectedControlRev:2}),{code:'JOB_FINISHED',status:409})
+  }
+  assert.equal(db.prepare('SELECT count(*) AS n FROM commands').get().n,2)
   server.store.change(()=>{const j=server.store.get(job.id);j.boardPermissions.steerBoard=false;server.store.save(j)})
   await assert.rejects(post(alice,input),{status:403,code:'BOARD_SCOPE_DENIED'})
   assert.deepEqual(await getStatus(),status)
@@ -261,11 +294,336 @@ test('Board v2 submits scoped commands over LAN and MCP, replays receipts and si
   await assert.rejects(getStatus(),{status:403,code:'BOARD_SCOPE_DENIED'})
 })
 
+test('registration requires this run’s host record and preserves its direct-child authority',async t=>{
+  const {board,server,config,alice,send,worker,peerRecord}=await fixture(t,2)
+  const job=await send(alice,'delegate'), other=await send(alice,'other-run')
+  const {boardProofTitle:title}=await worker(job)
+  const {boardProofTitle:otherTitle}=await worker(other)
+  const scope={...binding,callerWorkerId:'delegate'}
+  const foreign={principal:'another-principal',treeId:'another-tree'}
+  const proof=await peerRecord(title,scope)
+  const foreignProof=await peerRecord(otherTitle,foreign)
+  const path='/api/jobs/'+job.id+'/board', request=remote(alice)
+  for (const claim of [foreign,{...foreign,peerJobId:foreignProof},{...foreign,peerJobId:proof},
+    {...scope,callerWorkerId:null,peerJobId:proof}]) {
+    await assert.rejects(worker(job,claim),{code:'BOARD_SCOPE_DENIED',status:403})
+    await assert.rejects(request(path),{code:'BOARD_NOT_BOUND'})
+  }
+  await worker(job,{...binding,peerJobId:proof})
+  await worker(job)
+  const rootProof=await peerRecord(title,binding)
+  for (const claim of [foreign,{...binding,callerWorkerId:null},{...binding,peerJobId:rootProof}])
+    await assert.rejects(worker(job,claim),{code:'BOARD_SCOPE_DENIED',status:403})
+  assert.deepEqual(server.store.get(job.id).boardBinding,scope)
+
+  const steerable={...facts,capabilities:{supportedActions:['hold']}}
+  for (const [id,parent] of [['delegate',null],['child','delegate'],['sibling',null],['grandchild','child']])
+    board.worker(id,binding,steerable,parent)
+  const workers=(await (await request(path)).json()).workers
+  assert.deepEqual(workers.map(w=>w.id),['child','delegate'].map(id=>'w_'+digest(job.id+':'+id).slice(0,16)))
+  assert.deepEqual(workers.map(w=>w.supportedActions),[['hold'],[]])
+  const input={commandId:'delegated',action:'hold',expectedAttemptId:workers[0].attemptId,expectedControlRev:0,payload:{}}
+  const post=(targetWorkerId,change={})=>request(path+'/commands',{method:'POST',body:JSON.stringify({...input,targetWorkerId,...change})})
+  for (const id of ['delegate','sibling','grandchild','w_'+digest(job.id+':sibling').slice(0,16)])
+    await assert.rejects(post(id),{code:'BOARD_SCOPE_DENIED',status:403})
+  await assert.rejects(post('child',{action:'queued',payload:{text:'instruction'}}),{code:'ACTION_UNSUPPORTED'})
+  await assert.rejects(post('child',{callerWorkerId:null}),{code:'BOARD_ARGS_INVALID'})
+  assert.equal(board.db.prepare('SELECT count(*) AS n FROM commands').get().n,0)
+  assert.equal((await post(workers[0].id)).status,202)
+  assert.equal((await post('child')).status,202)
+  assert.deepEqual({...board.db.prepare('SELECT target,caller_worker_id FROM commands').get()},
+    {target:'child',caller_worker_id:'delegate'})
+  const lookup=()=>request(path+'/commands/delegated')
+  assert.equal((await lookup()).status,200)
+  board.db.exec("UPDATE workers SET parent_worker_id='sibling' WHERE worker_id='child'")
+  await assert.rejects(post('child'),{code:'BOARD_COMMAND_NOT_FOUND'})
+  await assert.rejects(lookup(),{code:'BOARD_COMMAND_NOT_FOUND'})
+  board.event('sibling')
+  const reader=openBoardReader(config)
+  assert.deepEqual(reader.readBoardChanges(server.store.boardBindings()),[])
+  board.event('delegate')
+  assert.deepEqual(reader.readBoardChanges(server.store.boardBindings()).map(row=>({...row})),[{jobId:job.id,seq:3}])
+})
+
+test('LAN receipt and replay redact artifact_preserved paths, error codes and the physical attempt',async t=>{
+  const {board,root,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'artifact')
+  await bind(job,binding)
+  const workspace=join(root,'private-worktree'), backup=join(root,'private-backup')
+  await mkdir(backup)
+  const src=process.env.AGENT_BRIDGE_TEST_SRC
+  if (src) {
+    const clone=spawn('git',['clone','--quiet','--no-local',process.cwd(),workspace],{windowsHide:true})
+    assert.equal((await once(clone,'exit'))[0],0)
+  } else await mkdir(workspace)
+  await writeFile(join(workspace,'changes.txt'),'preserved changes\n')
+  board.worker(workerId,binding,{...facts,workspace:{path:workspace},taskId:'private-task'})
+  board.db.exec("UPDATE workers SET harness='dsh',attempt_id='private-physical-attempt'")
+  const path='/api/jobs/'+job.id+'/board', request=remote(alice)
+  const snapshot=await (await request(path)).json(), [target]=snapshot.workers
+  const command={commandId:'artifact',targetWorkerId:target.id,expectedAttemptId:target.attemptId,
+    expectedControlRev:target.controlRev,action:'preempt',payload:{}}
+  const post=()=>request(path+'/commands',{method:'POST',body:JSON.stringify(command)})
+  await (await post()).json()
+  if (src) {
+    const {BoardStore}=await import(pathToFileURL(join(src,'board/store.mjs')))
+    const {consumeOwnerCommands}=await import(pathToFileURL(join(src,'board/wake.mjs')))
+    const {dispatchPreempt}=await import(pathToFileURL(join(src,'board/preempt.mjs')))
+    const host=new BoardStore({stateDir:root})
+    try {
+      const [claimed]=consumeOwnerCommands(host,'owner')
+      await dispatchPreempt(host,claimed,{backupRoot:backup,stop:async()=>({
+        acknowledged:true,stopConfirmed:true,evidenceRef:'private-physical-attempt'})})
+    } finally {host.close()}
+  } else {
+    board.db.prepare("INSERT INTO command_receipts VALUES ('artifact',2,?,'artifact_preserved',NULL,?)")
+      .run(Date.now(),workspace)
+  }
+  const artifact=board.db.prepare("SELECT * FROM command_receipts WHERE status='artifact_preserved'").get()
+  assert.ok(artifact)
+  if (src) {
+    assert.equal(await readFile(join(artifact.evidence_ref,'reconstructed','changes.txt'),'utf8'),'preserved changes\n')
+    t.diagnostic('Upstream dispatchPreempt preserved the worktree in a verified backup')
+  } else assert.equal(artifact.evidence_ref,workspace)
+  board.db.prepare("INSERT INTO command_receipts VALUES ('artifact',?,?,'unknown',?,?)")
+    .run(artifact.n+1,Date.now(),workspace,backup)
+  const status=await (await request(path+'/commands/artifact')).json()
+  const preserved=status.receipts.find(r=>r.status==='artifact_preserved')
+  assert.match(preserved.evidenceRef,/^e_[0-9a-f]{32}$/)
+  assert.equal(status.receipts.at(-1).code,null)
+  assert.match(status.receipts.at(-1).evidenceRef,/^e_[0-9a-f]{32}$/)
+  assert.deepEqual(await (await post()).json(),status)
+  assert.doesNotMatch(JSON.stringify([snapshot,status]),/private-|changes\.txt|connecter-board-/i)
+})
+
+test('receipt reads persist owner_offline only for the matching preempt attempt and dead local owner',async t=>{
+  const {board,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'offline')
+  await bind(job,binding)
+  const exited=spawn(process.execPath,['-e',''],{windowsHide:true})
+  await once(exited,'exit')
+  const dead=exited.pid, host=hostname(), request=remote(alice), path='/api/jobs/'+job.id+'/board'
+  for (const claimed of [false,true]) {
+    const id='owner-'+claimed
+    board.worker(id,binding,{...facts,mode:'delegate',ownerHost:host,ownerPid:process.pid})
+    const target=(await (await request(path)).json()).workers.find(w=>w.state==='running')
+    const command={commandId:id,targetWorkerId:target.id,expectedAttemptId:target.attemptId,
+      expectedControlRev:0,action:'preempt',payload:{}}
+    await (await request(path+'/commands',{method:'POST',body:JSON.stringify(command)})).json()
+    const db=board.db
+    if (claimed) {
+      db.prepare("UPDATE workers SET facts=json_set(facts,'$.preempt.ownerHost',?,'$.preempt.ownerPid',?) WHERE worker_id=?")
+        .run(host,process.pid,id)
+      db.prepare('UPDATE commands SET consumed=1 WHERE command_id=?').run(id)
+      db.prepare("INSERT INTO command_receipts VALUES (?,2,?,'owner_claimed',NULL,NULL)").run(id,Date.now())
+    }
+    const read=async()=>(await request(path+'/commands/'+id)).json()
+    const initial=await read()
+    assert.equal(initial.receipts.at(-1).status,claimed?'owner_claimed':'received')
+    const owner=claimed?'$.preempt':'$'
+    const setOwner=db.prepare('UPDATE workers SET facts=json_set(facts,?,?,?,?) WHERE worker_id=?')
+    setOwner.run(owner+'.ownerPid',dead,owner+'.ownerHost','another-host',id)
+    assert.deepEqual(await read(),initial)
+    setOwner.run(owner+'.ownerPid',dead,owner+'.ownerHost',host,id)
+    db.prepare("UPDATE workers SET attempt_id='replacement' WHERE worker_id=?").run(id)
+    assert.deepEqual(await read(),initial)
+    db.prepare("UPDATE workers SET attempt_id='attempt-1' WHERE worker_id=?").run(id)
+    const offline=await read()
+    assert.equal(offline.receipts.at(-1).status,'owner_offline')
+    assert.deepEqual(await read(),offline)
+    assert.equal(db.prepare('SELECT consumed FROM commands WHERE command_id=?').get(id).consumed,1)
+    const row=db.prepare('SELECT state,facts FROM workers WHERE worker_id=?').get(id)
+    assert.equal(row.state,'unknown')
+    assert.equal(JSON.parse(row.facts).preempt.status,'owner_offline')
+    assert.ok(!JSON.parse(row.facts).pendingCommands.includes(id))
+    assert.equal(db.prepare("SELECT count(*) AS n FROM board_events WHERE kind='receipt' AND worker_id=?").get(id).n,1)
+  }
+})
+
+test('reopening the relay retires legacy self-asserted bindings and their board notifications',async t=>{
+  const {server,config,alice,send,bind}=await fixture(t)
+  const legacy=await send(alice,'legacy'), current=await send(alice,'verified')
+  await bind(current,binding)
+  const store=server.store
+  store.change(()=>{
+    const job=store.get(legacy.id)
+    store.save({...job,boardBinding:binding,boardSeq:100})
+    for (const jobId of [legacy.id,current.id]) store.appendEvent({type:'board.changed',jobId,at:Date.now()})
+  })
+  const reopened=new Store(config.dataDir)
+  try {
+    assert.equal(reopened.get(legacy.id).boardBinding,undefined)
+    assert.equal(reopened.get(legacy.id).boardSeq,undefined)
+    assert.deepEqual(reopened.get(current.id).boardBinding,{...binding,callerWorkerId:null})
+    assert.deepEqual(reopened.events(0,alice.clientId).filter(e=>e.type==='board.changed').map(e=>e.jobId),[current.id])
+  } finally { reopened.db.close() }
+  await assert.rejects(remote(alice)('/api/jobs/'+legacy.id+'/board'),{code:'BOARD_NOT_BOUND'})
+})
+
+test('a streamed command rechecks the dispatch permission and bearer after the first body chunk',async t=>{
+  const {board,server,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'auth')
+  await bind(job,binding)
+  board.worker(workerId,binding,{...facts,capabilities:{supportedActions:['hold']}})
+  const path='/api/jobs/'+job.id+'/board', [target]=(await (await remote(alice)(path)).json()).workers
+  for (const revokeToken of [false,true]) {
+    const body=new PassThrough(), part=Promise.withResolvers()
+    server.lanServer.once('request',req=>req.once('data',part.resolve))
+    const response=fetch(alice.serverUrl+path+'/commands',{method:'POST',body,duplex:'half',
+      headers:{Authorization:'Bearer '+alice.token},signal:AbortSignal.timeout(5000)})
+    body.write('{')
+    await part.promise
+    if (revokeToken) revoke(server.store.db,'alice')
+    else server.store.change(()=>{
+      const j=server.store.get(job.id)
+      j.boardPermissions.steerBoard=false
+      server.store.save(j)
+    })
+    body.end(JSON.stringify({commandId:'pending-upload',targetWorkerId:target.id,expectedAttemptId:target.attemptId,
+      expectedControlRev:0,action:'hold',payload:{}}).slice(1))
+    const result=await response
+    assert.equal(result.status,revokeToken?401:403)
+    assert.equal((await result.json()).error,revokeToken?'UNAUTHORIZED':'BOARD_SCOPE_DENIED')
+    assert.equal(board.db.prepare('SELECT count(*) AS n FROM commands').get().n,0)
+    if (!revokeToken) server.store.change(()=>{
+      const j=server.store.get(job.id)
+      j.boardPermissions.steerBoard=true
+      server.store.save(j)
+    })
+  }
+})
+
+test('SSE routes normal job transitions to the dispatcher with board reads disabled, including legacy dispatches',async t=>{
+  const {server,config,alice,bob,send,bind,service}=await fixture(t)
+  const job=await send(alice,'retained-legacy'), unowned=await send(alice,'pruned-legacy')
+  await bind(job,binding)
+  const store=server.store
+  store.change(()=>{
+    store.db.prepare("UPDATE jobs SET doc=json_remove(doc,'$.dispatchClientId','$.boardPermissions') WHERE id IN (?,?)")
+      .run(job.id,unowned.id)
+    store.db.prepare('DELETE FROM dedupe WHERE job=?').run(unowned.id)
+  })
+  const reopened=new Store(config.dataDir)
+  try {
+    assert.equal(reopened.get(job.id).dispatchClientId,alice.clientId)
+    assert.equal(reopened.get(unowned.id).dispatchClientId,undefined)
+  } finally { reopened.db.close() }
+  const cursor=store.eventWindow().latest
+  // Exercise both a missing legacy permission and an explicit board opt-out.
+  const args={jobId:job.id,runId:store.get(job.id).runId}, request=remote(alice)
+  const q=await service.call('connecter_submit_report',{...args,kind:'needs_input',text:'Choose a path'})
+  const decide=async body=>(await request('/api/jobs/'+job.id+'/respond',{method:'POST',body:JSON.stringify(body)})).json()
+  const reply=await decide({action:'reply',questionId:q.questionId,message:'Continue'})
+  await service.call('connecter_ack_decision',{...args,seq:reply.seq})
+  store.change(()=>{
+    const j=store.get(job.id)
+    j.boardPermissions={readBoard:false,steerBoard:false}
+    store.save(j)
+    store.appendEvent({type:'board.changed',jobId:job.id,at:Date.now()})
+  })
+  const proposal=await service.call('connecter_submit_report',{...args,kind:'plan_proposal',text:'Ready'})
+  const approve=await decide({action:'approve',proposalId:proposal.proposalId})
+  await service.call('connecter_ack_decision',{...args,seq:approve.seq})
+  await service.call('connecter_submit_report',{...args,kind:'completed',text:'Done'})
+  const stream=await subscribe(t,alice,cursor), seen=[]
+  for await (const frame of stream.frames) {
+    assert.ok(frame.includes(job.id))
+    assert.doesNotMatch(frame,/board.changed/)
+    const event=JSON.parse(frame.match(/^data: (.+)$/m)[1])
+    seen.push(event.status)
+    if (event.status==='completed') break
+  }
+  assert.ok(seen.includes('needs_input'))
+  assert.ok(seen.includes('awaiting_approval'))
+  assert.deepEqual(store.events(0,bob.clientId),[])
+  assert.ok(!store.events(0,alice.clientId).some(e=>e.jobId===unowned.id))
+})
+
+test('LAN preempt pins workspace and sessions at receipt, and rolls back on cleanup conflict or incomplete schema',async t=>{
+  const {board,root,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'preempt')
+  await bind(job,binding)
+  const db=board.db, session='current-session', init='init-session'
+  const original={...facts,mode:'delegate',workspace:{path:root},sessionId:session,resumePoint:{initSessionId:init},
+    capabilities:{observe:true,supportedActions:['hold']},pendingCommands:['previous']}
+  board.worker(workerId,binding,original)
+  const [target]=(await (await remote(alice)('/api/jobs/'+job.id+'/board')).json()).workers
+  const input={commandId:'preempt-ingress',targetWorkerId:target.id,expectedAttemptId:target.attemptId,
+    expectedControlRev:0,action:'preempt',payload:{}}
+  const submit=(command=input)=>remote(alice)('/api/jobs/'+job.id+'/board/commands',{method:'POST',body:JSON.stringify(command)})
+  const row=()=>db.prepare('SELECT state,control_rev,facts FROM workers WHERE worker_id=?').get(workerId)
+  const before=row()
+  // The final pin conflicts after earlier pins have been inserted in the same entry transaction.
+  db.prepare("INSERT INTO session_pins VALUES ('codex',?,'','cleanup_claim',1)").run(init)
+  await assert.rejects(submit(),{code:'SESSION_CLEANUP_CLAIMED',status:409})
+  assert.deepEqual(row(),before)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM session_pins').get().n,1)
+  for (const table of ['commands','command_receipts','board_events'])
+    assert.equal(db.prepare('SELECT count(*) AS n FROM '+table).get().n,0)
+  const unsupported={...input,commandId:'preempt-queue',targetWorkerId:'queue'}
+  board.worker('queue',binding,{mode:'queue',capabilities:{supportedActions:['hold','preempt']}})
+  db.exec('ALTER TABLE session_pins RENAME TO saved_pins')
+  await assert.rejects(submit(),{code:'BOARD_UNAVAILABLE',status:503})
+  await assert.rejects(submit(unsupported),{code:'BOARD_UNAVAILABLE',status:503})
+  assert.deepEqual(row(),before)
+  db.exec("ALTER TABLE saved_pins RENAME TO session_pins; DELETE FROM session_pins WHERE holder=''")
+  db.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON command_receipts BEGIN SELECT raise(ABORT,'fixture'); END")
+  await assert.rejects(submit(),{code:'BOARD_UNAVAILABLE',status:503})
+  assert.deepEqual(row(),before)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM session_pins').get().n,0)
+  db.exec('DROP TRIGGER fail_receipt')
+
+  const response=await submit(), view=await response.json()
+  assert.equal(response.status,202)
+  const [{status,at}]=view.receipts
+  assert.equal(status,'received')
+  assert.equal(db.prepare('SELECT consumed FROM commands').get().consumed,0)
+  const native=await realpath(root), directory=process.platform==='win32' ? native.toLowerCase() : native
+  const ids=['workspace:'+directory,session,init].sort()
+  const pins=db.prepare('SELECT harness,session_id,holder,reason,at FROM session_pins ORDER BY session_id').all()
+  assert.deepEqual(pins.map(p=>({...p})),ids.map(session_id=>({harness:'codex',session_id,holder:workerId,reason:'dirty_workspace',at})))
+  const updated=row()
+  assert.equal(updated.state,'unknown')
+  assert.equal(updated.control_rev,1)
+  assert.deepEqual(JSON.parse(updated.facts),{...original,pendingCommands:['previous',input.commandId],
+    capabilities:{observe:true,supportedActions:['hold','preempt'],preempt:'peer_cancel'},
+    preempt:{commandId:input.commandId,attemptId:'attempt-1',directory,stopConfirmed:false,status:'received'}})
+  assert.deepEqual(await (await submit()).json(),view)
+  assert.deepEqual(row(),updated)
+  for (const id of ids) {
+    const claim=db.prepare(`INSERT INTO session_pins SELECT 'codex',?,'','cleanup_claim',?
+      WHERE NOT EXISTS (SELECT 1 FROM session_pins WHERE harness='codex' AND session_id=?)`).run(id,at+1,id)
+    assert.equal(claim.changes,0)
+  }
+  // Run the actual consumer checks too when the upstream source checkout is available.
+  if (process.env.AGENT_BRIDGE_TEST_SRC) {
+    const src=process.env.AGENT_BRIDGE_TEST_SRC
+    const {BoardStore}=await import(pathToFileURL(join(src,'board','store.mjs')))
+    const {isSessionPinned,tryClaimSessionCleanup}=await import(pathToFileURL(join(src,'board','commands.mjs')))
+    const {assertWorkspaceAvailable}=await import(pathToFileURL(join(src,'board','preempt.mjs')))
+    const store=new BoardStore({stateDir:root})
+    try {
+      for (const sessionId of ids) {
+        const scope={harness:'codex',sessionId}
+        assert.equal(isSessionPinned(store,scope),true)
+        assert.deepEqual(tryClaimSessionCleanup(store,scope),{claimed:false,reasons:['dirty_workspace']})
+      }
+      assert.throws(()=>assertWorkspaceAvailable(store,join(root,'subdir'),'restart'),{code:'WORKSPACE_PINNED'})
+    } finally { store.close() }
+    t.diagnostic('Upstream session cleanup and overlapping workspace admission both rejected')
+  }
+  assert.equal((await submit(unsupported)).status,202)
+  const queue=db.prepare("SELECT state,facts FROM workers WHERE worker_id='queue'").get()
+  assert.equal(queue.state,'unknown')
+  assert.deepEqual(JSON.parse(queue.facts).capabilities,{supportedActions:['hold'],preempt:'unsupported'})
+  assert.equal(JSON.parse(queue.facts).preempt.directory,null)
+})
+
 test('SSE isolates job and board events, polls a live writer and resumes a disconnected cursor',async t=>{
-  const {board,server,alice,bob,send,worker}=await fixture(t)
+  const {board,server,alice,bob,send,bind}=await fixture(t)
   const a=await send(alice,'a'), b=await send(bob,'b')
-  await worker(a,binding)
-  await worker(b,{...binding,principal:'bob'})
+  await bind(a,binding)
+  await bind(b,{...binding,principal:'bob'})
   board.worker()
   board.worker('bob-worker',{...binding,principal:'bob'})
   board.event('bob-worker')
@@ -301,26 +659,65 @@ test('expired cursors reset and replay retained owner events after 500 events or
   const job=await send(alice,'window'), store=server.store
   const other=await send(bob,'other')
   store.change(()=>{for(let i=0;i<501;i++)store.save(store.get(other.id));store.save(store.get(job.id))})
-  for(const allExpired of [false,true]){
-    const cursor=allExpired ? store.eventWindow().latest : 1
-    if(allExpired) store.db.exec('UPDATE events SET at=0')
-    const stream=await subscribe(t,alice,cursor)
-    assert.match((await stream.frames.next()).value,/event: reset_required\ndata: {"reason":"CURSOR_EXPIRED"}$/)
-    if(!allExpired) {
-      const retained=(await stream.frames.next()).value
-      assert.ok(retained.includes(job.id))
-      assert.ok(retained.startsWith('id: '+store.eventWindow().latest+'\n'))
-    }
-    store.change(()=>store.save(store.get(job.id)))
-    assert.ok((await stream.frames.next()).value.includes(job.id))
-    stream.stop.abort()
+  for(const situation of ['too old','ahead','all expired']){
+    if(situation==='all expired') store.db.exec('UPDATE events SET at=0')
+    const {first,latest}=store.eventWindow()
+    const cursor=situation==='ahead'?latest+100:1
+    const stream=events(await remote(alice)('/api/events',{headers:{'Last-Event-ID':String(cursor)},
+      signal:AbortSignal.timeout(10000)}))
+    const reset=(await stream.next()).value
+    assert.deepEqual(reset,{type:'reset_required',reason:'CURSOR_EXPIRED',id:first===null?latest:first-1})
+    await stream.return()
+    const reconnect=await subscribe(t,alice,reset.id)
+    if(first===null)store.change(()=>store.save(store.get(job.id)))
+    const retained=(await reconnect.frames.next()).value
+    assert.ok(retained.includes(job.id))
+    assert.doesNotMatch(retained,/reset_required/)
+    reconnect.stop.abort()
   }
 })
 
+test('a real board writer lock returns a retryable 503 promptly and leaves loopback responsive',async t=>{
+  const {board,server,config,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'lock-board')
+  await bind(job,binding)
+  board.worker(workerId,binding,{...facts,capabilities:{supportedActions:['hold']}})
+  const path='/api/jobs/'+job.id+'/board', request=remote(alice)
+  const [target]=(await (await request(path)).json()).workers
+  const command={commandId:'locked',targetWorkerId:target.id,expectedAttemptId:target.attemptId,
+    expectedControlRev:0,action:'hold',payload:{}}
+  const post=()=>request(path+'/commands',{method:'POST',body:JSON.stringify(command)})
+  const lock=new DatabaseSync(join(config.boardStateDir,'board.sqlite'))
+  try {
+    lock.exec('BEGIN IMMEDIATE')
+    const start=performance.now()
+    await Promise.all([
+      assert.rejects(post(),{code:'BOARD_UNAVAILABLE',status:503}),
+      workerRequest(config,'wait-decision',{jobId:job.id,runId:server.store.get(job.id).runId,seconds:0})
+    ])
+    const elapsed=performance.now()-start
+    assert.ok(elapsed<1500,'locked board and loopback responses took '+elapsed+' ms')
+    t.diagnostic('Locked board 503 and loopback reply: '+elapsed.toFixed(0)+' ms')
+    assert.equal(board.db.prepare('SELECT count(*) AS n FROM commands').get().n,0)
+  } finally {lock.close()}
+  assert.equal((await post()).status,202)
+})
+
+test('LAN snapshots project the four host parking reasons',async t=>{
+  const {board,alice,send,bind}=await fixture(t,2)
+  const job=await send(alice,'parked')
+  await bind(job,binding)
+  const reasons=['approval','dependency','hold','instruction']
+  for (const reason of reasons) board.worker(reason,binding,{...facts,parkedReason:reason})
+  board.db.exec("UPDATE workers SET state='parked',attempt_id=NULL")
+  const snapshot=await (await remote(alice)('/api/jobs/'+job.id+'/board')).json()
+  assert.deepEqual(snapshot.workers.map(w=>[w.state,w.parkedReason,w.attemptId]),reasons.map(r=>['parked',r,null]))
+})
+
 test('scheduled board sync retries a busy relay write without losing its checkpoint',async t=>{
-  const {server,alice,board,send,worker,config}=await fixture(t)
+  const {server,alice,board,send,bind,config}=await fixture(t)
   const job=await send(alice,'busy')
-  await worker(job,binding)
+  await bind(job,binding)
   board.worker()
   const callbacks=[]
   const interval=globalThis.setInterval
@@ -349,7 +746,7 @@ test('reader opens existing WAL only and rejects unsupported schemas without mod
   const root=await mkdtemp(join(tmpdir(),'connecter-schema-'))
   t.after(()=>rm(root,{recursive:true,force:true}))
   const reader=openBoardReader({boardStateDir:root})
-  const job={id:'job',boardBinding:binding}, read=()=>reader.readJobBoard(job)
+  const job={id:'job',boardBinding:{...binding,callerWorkerId:null}}, read=()=>reader.readJobBoard(job)
   assert.throws(read,{code:'BOARD_UNAVAILABLE'})
   assert.throws(()=>reader.submitCommand(job,'client',{}),{code:'BOARD_UNAVAILABLE'})
   await assert.rejects(stat(join(root,'board.sqlite')),{code:'ENOENT'})
@@ -377,25 +774,33 @@ test('reader opens existing WAL only and rejects unsupported schemas without mod
 // Runs in a fresh Node process, without the test runner or the measuring client.
 async function measureServer() {
   const {startServer} = await import('./src/server/http.mjs')
-  const {digest} = await import('./src/auth.mjs')
+  const {digest,machineId} = await import('./src/auth.mjs')
   const {setTimeout:delay} = await import('node:timers/promises')
   const {once} = await import('node:events')
   const {config,scenario,binding} = JSON.parse(process.argv[1])
   const server = await startServer(config)
   try {
     const token='a'.repeat(64)
-    const job={id:'measured-job',status:'planning',boardBinding:binding}
+    const job={id:'measured-job',status:'planning',boardBinding:{...binding,callerWorkerId:null}}
     server.store.db.prepare('INSERT INTO clients VALUES (?,?,?)').run('owner','measurement',digest(token))
-    server.store.change(()=>server.store.create(job,'unused','owner','measure','measure'))
+    const dispatched=scenario==='dispatch + registration + SSE disconnected'
+    if (!dispatched) server.store.change(()=>server.store.create(job,'unused','owner','measure','measure'))
     const disconnected=Promise.withResolvers()
+    const sidecarClosed=Promise.withResolvers()
     server.lanServer.on('request',(req,res)=>{
       if(req.url==='/api/events')res.once('close',disconnected.resolve)
     })
+    server.localServer.on('request',(req,res)=>{
+      if(req.url==='/local/sidecar/events')res.once('close',sidecarClosed.resolve)
+    })
     const sample=once(process,'message')
-    process.send({port:server.lanServer.address().port,token})
+    process.send({port:server.lanServer.address().port,localPort:server.localServer.address().port,
+      serverMachineId:machineId(server.store.db),token})
     await sample
-    if(scenario==='SSE disconnected')await disconnected.promise
-    await delay(1000)
+    if(scenario==='SSE disconnected' || dispatched)await disconnected.promise
+    if(dispatched)await sidecarClosed.promise
+    // Allow the dispatch connections' keep-alive timers and normal idle GC to run.
+    await delay(dispatched?10000:1000)
     const samples=[]
     for(let i=0;i<3;i++){
       samples.push(process.memoryUsage().rss / (1024*1024))
@@ -408,11 +813,12 @@ async function measureServer() {
   }
 }
 
-test('actual idle server RSS in three scenarios',{timeout:45000},async t=>{
+test('actual idle server RSS before and after dispatch, registration and disconnect',{timeout:60000},async t=>{
   const measured=[]
-  for(const scenario of ['board disabled','board enabled idle','SSE disconnected']){
+  for(const scenario of ['board disabled','board enabled idle','SSE disconnected','dispatch + registration + SSE disconnected']){
     const root=await mkdtemp(join(tmpdir(),'connecter-rss-'))
-    const config={mode:'server',lanHost:'127.0.0.1',lanPort:0,localPort:0,projects:{},dataDir:join(root,'relay')}
+    const config={mode:'server',lanHost:'127.0.0.1',lanPort:0,localPort:0,projects:{demo:root},
+      dataDir:join(root,'relay'),previewDir:join(root,'previews')}
     if(scenario!=='board disabled'){
       config.boardStateDir=root
       const board=producer(root)
@@ -422,11 +828,38 @@ test('actual idle server RSS in three scenarios',{timeout:45000},async t=>{
       JSON.stringify({config,scenario,binding})],{windowsHide:true,stdio:['ignore','ignore','inherit','ipc']})
     const exit=once(child,'exit')
     try{
-      const [{port,token}]=await Promise.race([once(child,'message'),exit.then(([code])=>{throw Error('RSS child exited '+code)})])
+      const [{port,localPort,serverMachineId,token}]=await Promise.race([once(child,'message'),exit.then(([code])=>{throw Error('RSS child exited '+code)})])
       const url='http://127.0.0.1:'+port, headers={Authorization:'Bearer '+token}
-      const response=await fetch(url+(config.boardStateDir?'/api/jobs/measured-job/board':'/api/jobs/measured-job'),{headers})
-      assert.equal(response.status,200)
-      await response.json()
+      if(scenario==='dispatch + registration + SSE disconnected'){
+        const request=remote({serverUrl:url,serverMachineId,token})
+        const signal=AbortSignal.timeout(15000)
+        const local='http://127.0.0.1:'+localPort+'/local/sidecar/'
+        const sidecar=events(await fetch(local+'events',{signal}))
+        const {bundleHash}=await packPreview({previewDir:config.previewDir,plan:'Measure the warmed relay.'})
+        const launch=dispatch(config,request,{bundleHash,targetProject:'demo',targetHarness:'antigravity',idempotencyKey:'rss'})
+        const command=(await sidecar.next()).value
+        assert.ok(command.pointer.includes('PROMPT.md'))
+        const ack=await fetch(local+'heartbeat',{method:'POST',body:JSON.stringify({requestId:command.requestId,ok:true}),signal})
+        assert.equal(ack.status,200)
+        await ack.json()
+        const job=await launch
+        assert.equal(job.status,'launching')
+        const dir=join(config.dataDir,'jobs',job.id)
+        const file=(await readdir(dir)).find(name=>name.startsWith('worker-'))
+        const {runId}=JSON.parse(await readFile(join(dir,file),'utf8'))
+        const stream=events(await request('/api/events',{headers:{'Last-Event-ID':'latest'},signal}))
+        const registration=await workerRequest({...config,localPort},'register',{jobId:job.id,runId,harnessSessionId:'rss',pid:process.pid})
+        assert.equal(registration.job.status,'planning')
+        const event=(await stream.next()).value
+        assert.equal(event.jobId,job.id)
+        assert.equal(event.status,'planning')
+        await stream.return()
+        await sidecar.return()
+      } else {
+        const response=await fetch(url+(config.boardStateDir?'/api/jobs/measured-job/board':'/api/jobs/measured-job'),{headers})
+        assert.equal(response.status,200)
+        await response.json()
+      }
       if(scenario==='SSE disconnected'){
         const stop=new AbortController()
         const stream=await fetch(url+'/api/events',{headers,signal:stop.signal})

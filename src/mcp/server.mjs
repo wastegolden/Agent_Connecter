@@ -36,7 +36,9 @@ const clientTools = [
 const serverTools = [
   ['job_context','Register the actual harness session and CLI PID. Return local plan and context paths.',{
     ...job,harnessSessionId:str,pid:{type:'integer',minimum:1},
-    boardBinding:{type:'object',properties:{principal:{type:'string',minLength:1},treeId:{type:'string',minLength:1}},
+    boardBinding:{type:'object',description:'Register once without boardBinding to get boardProofTitle. Use it as the title of a planned peer_ask, then register with its jobId as peerJobId and its Board principal and treeId. The host derives the caller scope.',
+      properties:{principal:{type:'string',minLength:1},treeId:{type:'string',minLength:1},
+        callerWorkerId:{type:['string','null']},peerJobId:str},
       required:['principal','treeId'],additionalProperties:false}},[...jobFields,'harnessSessionId','pid']],
   ['submit_report','Submit plan, progress, question or final evidence as Markdown.',{
     ...job,kind:{enum:['plan_proposal','progress','needs_input','completed','failed']},text:str},[...jobFields,'kind','text']],

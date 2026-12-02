@@ -26,6 +26,18 @@ export class Store extends EventEmitter {
       CREATE TABLE IF NOT EXISTS reports(seq INTEGER PRIMARY KEY, job TEXT, doc TEXT);
       CREATE TABLE IF NOT EXISTS decisions(seq INTEGER PRIMARY KEY, job TEXT, doc TEXT);
       CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, doc TEXT);
+      -- Old registrations stored worker-supplied pairs with no authenticated caller scope.
+      BEGIN IMMEDIATE;
+      -- The dispatch dedupe record is the ownership evidence for pre-board jobs.
+      UPDATE jobs SET doc=json_set(doc,'$.dispatchClientId',owner.client)
+        FROM (SELECT job,min(client) AS client FROM dedupe GROUP BY job HAVING count(DISTINCT client)=1) owner
+        WHERE jobs.id=owner.job AND jobs.doc ->> '$.dispatchClientId' IS NULL;
+      DELETE FROM events WHERE doc ->> '$.type'='board.changed' AND doc ->> '$.jobId' IN
+        (SELECT id FROM jobs WHERE json_type(doc,'$.boardBinding')='object'
+         AND json_type(doc,'$.boardBinding.callerWorkerId') IS NULL);
+      UPDATE jobs SET doc=json_remove(doc,'$.boardBinding','$.boardSeq') WHERE json_type(doc,'$.boardBinding')='object'
+        AND json_type(doc,'$.boardBinding.callerWorkerId') IS NULL;
+      COMMIT;
     `)
     db.prepare('INSERT OR IGNORE INTO identity VALUES (1,?)').run(randomUUID())
   }
@@ -90,7 +102,7 @@ export class Store extends EventEmitter {
     return result
   }
 
-  register(id, {harnessSessionId,pid,boardBinding}) {
+  register(id, {harnessSessionId,pid,boardBinding}, verifyBinding) {
     if (typeof harnessSessionId !== 'string' || !harnessSessionId || harnessSessionId.startsWith('-') ||
         /[;\x00-\x1f\x7f]/.test(harnessSessionId) || !Number.isSafeInteger(pid) || pid < 1) fail('SESSION_ID_AND_PID_REQUIRED')
     const job = this.get(id)
@@ -99,10 +111,17 @@ export class Store extends EventEmitter {
       fail('SESSION_MISMATCH', 409)
     this.sessionFree(harnessSessionId, id)
     if (boardBinding !== undefined) {
-      const {principal, treeId} = boardBinding ?? {}
-      if (![principal, treeId].every(v => typeof v === 'string' && v.trim())) fail('INVALID_BOARD_BINDING')
-      if (principal !== job.boardBinding?.principal || treeId !== job.boardBinding?.treeId) delete job.boardSeq
-      job.boardBinding = {principal, treeId}
+      const {principal,treeId,callerWorkerId,peerJobId} = boardBinding ?? {}
+      if (![principal,treeId].every(v => typeof v === 'string' && v.trim()) ||
+          Object.keys(boardBinding).some(k => !['principal','treeId','callerWorkerId','peerJobId'].includes(k)) ||
+          (callerWorkerId != null && (typeof callerWorkerId !== 'string' || !callerWorkerId.trim()))) fail('INVALID_BOARD_BINDING')
+      const prior = job.boardBinding
+      const scope = peerJobId === undefined ? prior : verifyBinding?.(job,peerJobId)
+      if (!scope || scope.principal !== principal || scope.treeId !== treeId ||
+          (callerWorkerId !== undefined && scope.callerWorkerId !== callerWorkerId) ||
+          (prior && (prior.principal !== principal || prior.treeId !== treeId || prior.callerWorkerId !== scope.callerWorkerId)))
+        fail('BOARD_SCOPE_DENIED',403)
+      job.boardBinding = scope
     }
     Object.assign(job, {harnessSessionId, pid, heartbeat: Date.now()})
     if (job.status === 'launching') job.status = 'planning'
@@ -181,7 +200,8 @@ export class Store extends EventEmitter {
 
   boardBindings() {
     return this.db.prepare(`SELECT id AS jobId, doc ->> '$.boardBinding.principal' AS principal,
-      doc ->> '$.boardBinding.treeId' AS treeId, doc ->> '$.boardSeq' AS afterSeq,
+      doc ->> '$.boardBinding.treeId' AS treeId, doc ->> '$.boardBinding.callerWorkerId' AS callerWorkerId,
+      doc ->> '$.boardSeq' AS afterSeq,
       (doc ->> '$.status') IN ('completed','cancelled','failed') AS finished FROM jobs
       WHERE json_type(doc,'$.boardBinding')='object' AND json_type(doc,'$.boardPermissions.readBoard')='true'`).all()
   }
@@ -193,7 +213,8 @@ export class Store extends EventEmitter {
 
   events(after, client) {
     const scope = client === undefined ? '' : `JOIN jobs j ON j.id=e.doc ->> '$.jobId'
-      AND j.doc ->> '$.dispatchClientId'=? AND json_type(j.doc,'$.boardPermissions.readBoard')='true'`
+      AND j.doc ->> '$.dispatchClientId'=? AND (e.doc ->> '$.type' IS NOT 'board.changed'
+        OR json_type(j.doc,'$.boardPermissions.readBoard')='true')`
     return this.db.prepare(`SELECT e.id,e.doc FROM events e ${scope} WHERE e.id>? AND e.at>? ORDER BY e.id`)
       .all(...(client === undefined ? [] : [client]), after, Date.now()-day)
       .map(r=>({id:r.id,...JSON.parse(r.doc)}))

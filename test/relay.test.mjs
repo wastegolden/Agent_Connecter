@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
@@ -12,6 +13,7 @@ import { machineId, pairingCode, revoke, digest } from '../src/auth.mjs'
 import { credentials, link, remote, dispatch, workerRequest, events } from '../src/client/http.mjs'
 import { packPreview } from '../src/packer/index.mjs'
 import { Store } from '../src/store.mjs'
+import { pluginVersion, protocolVersion } from '../src/config.mjs'
 
 const post = data => ({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
 const code = name => error => error.code === name
@@ -234,14 +236,15 @@ test('SSE resumes after Last-Event-ID, respects retention, exposes live sidecar 
   const sub=new AbortController()
   const stream=events(await request('/api/events',{signal:sub.signal}))
   const initial=(await stream.next()).value
-  sub.abort()
   await stream.return()
+  sub.abort()
   const worker1=await worker(job)
   await worker1.call('register',{harnessSessionId:'sse',pid:2})
   const again=new AbortController()
   const replay=events(await request('/api/events',{signal:again.signal,headers:{'Last-Event-ID':String(initial.id)}}))
   assert.deepEqual([(await replay.next()).value.status,(await replay.next()).value.status],['launching','planning'])
-  again.abort();await replay.return()
+  await replay.return()
+  again.abort()
   const store=server.store
   store.change(()=>{for(let i=0;i<505;i++)store.save(store.get(job.id))})
   assert.equal(store.events(0).length,500)
@@ -268,7 +271,34 @@ test('SSE resumes after Last-Event-ID, respects retention, exposes live sidecar 
   const latestRes=await request('/api/events',{signal:latestCtrl.signal,headers:{'Last-Event-ID':'latest'}})
   assert.equal(latestRes.status,200)
   latestCtrl.abort()
-  side.abort();await commands.return()
+  await commands.return()
+  side.abort()
+})
+
+test('notifier reconnects using the SSE reset id, including zero', {timeout:20000}, async t=>{
+  const root=await mkdtemp(join(process.cwd(),'.relay-test-')), cursors=[]
+  const serverMachineId=randomUUID()
+  const server=createServer((req,res)=>{
+    res.setHeader('X-Protocol-Version',protocolVersion)
+    res.setHeader('X-Plugin-Version',pluginVersion)
+    res.setHeader('X-Server-Machine-Id',serverMachineId)
+    if (req.url==='/health') return res.end('{}')
+    cursors.push(req.headers['last-event-id'])
+    if (cursors.length>2) {res.writeHead(401);return res.end('{}')}
+    res.writeHead(200,{'Content-Type':'text/event-stream'})
+    res.write('id: '+(cursors.length===1?27:0)+'\r\nevent: reset_required\r')
+    res.end('\ndata: {"reason":"CURSOR_EXPIRED"}\r\n\r\n')
+  })
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true})})
+  const serverUrl='http://127.0.0.1:'+server.address().port
+  await writeFile(join(root,'credentials.json'),JSON.stringify({serverUrl,serverMachineId,token:'a'.repeat(64)}))
+  const child=spawn(process.execPath,['bin/connecter-notifier.mjs'],{windowsHide:true,stdio:'ignore',
+    env:{...process.env,AGENT_CONNECTER_HOME:root}})
+  t.after(()=>{if(child.exitCode===null && child.signalCode===null) child.kill()})
+  assert.equal((await once(child,'exit'))[0],1)
+  assert.deepEqual(cursors,['latest','27','0'])
 })
 
 test('remote sessions listing and redacted transcript extraction with paging',async t=>{

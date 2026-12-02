@@ -1,4 +1,3 @@
-import http from 'node:http'
 import { createReadStream, mkdirSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -8,6 +7,10 @@ import { Store } from '../store.mjs'
 import { clientAuth, pair, digest, machineId, secret, matches } from '../auth.mjs'
 import { harnesses, protocolVersion, pluginVersion, fail, targets, workerFile } from '../config.mjs'
 import { createLauncher } from '../launcher/index.mjs'
+
+// The Node 24 HTTP ESM namespace also initializes the fetch client (undici).
+// The relay listeners only need the server constructor.
+const {createServer} = process.getBuiltinModule('http')
 
 async function body(req) {
   let bytes = 0
@@ -225,10 +228,11 @@ export async function startServer(config, launcherFactory = createLauncher) {
       fail('WORKER_UNAUTHORIZED',403)
     const input = await body(req)
     if (action === 'register') {
-      const job = store.change(()=>store.register(jobId,input))
+      const job = store.change(()=>store.register(jobId,input,board?.verifyBinding))
       launcher.registered(jobId)
       const dir = join(jobsDir,jobId)
       return json(res,{job:publicJob(job),dir,plan:join(dir,'PLAN.md'),context:join(dir,'CONTEXT'),
+        ...(board && !job.boardBinding ? {boardProofTitle:board.proofTitle(job)} : {}),
         decision:store.decision(job)})
     }
     if (action === 'wait-decision') return waitDecision(res,jobId,input.seconds ?? 50)
@@ -298,18 +302,16 @@ export async function startServer(config, launcherFactory = createLauncher) {
       }
       if (rawCursor === 'latest') cursor = store.eventWindow().latest
       sse(res)
-      let firstDelivery = rawCursor !== 'latest'
       function deliver() {
         if (closing || res.destroyed) return
         if (!store.db.prepare('SELECT 1 FROM clients WHERE id=?').get(client)) return res.end()
         if (res.writableNeedDrain) return
         const {first, latest} = store.eventWindow()
-        if (!firstDelivery && latest <= cursor) return
-        const expired = first !== null ? cursor < first - (firstDelivery ? 0 : 1) : latest > 0 && cursor <= latest
-        firstDelivery = false
-        if (cursor > 0 && expired) {
+        if (cursor === latest) return
+        const replayFrom = first === null ? latest : first - 1
+        if (cursor < replayFrom || cursor > latest) {
           // Announce the gap, then replay every surviving event in this client's scope.
-          cursor = first === null ? latest : first - 1
+          cursor = replayFrom
           if (!res.write('id: '+cursor+'\nevent: reset_required\ndata: {"reason":"CURSOR_EXPIRED"}\n\n')) return
         }
         for (const event of store.events(cursor, client)) {
@@ -331,9 +333,9 @@ export async function startServer(config, launcherFactory = createLauncher) {
       const job = boardJob(boardRoute[1],client,post ? 'steerBoard' : 'readBoard')
       if (post) {
         const input = await body(req)
-        // Local registration can replace the binding while an upload is in progress.
-        const current = boardJob(job.id,client,'steerBoard')
-        return json(res,board.submitCommand(current,client,input),202)
+        const currentClient = clientAuth(store.db,req.headers.authorization)
+        const current = boardJob(job.id,currentClient,'steerBoard')
+        return json(res,board.submitCommand(current,currentClient,input),202)
       }
       if (boardRoute[3]) {
         let commandId
@@ -363,7 +365,7 @@ export async function startServer(config, launcherFactory = createLauncher) {
   }
 
   function listen(handler) {
-    return http.createServer(async (req,res) => {
+    return createServer(async (req,res) => {
       res.setHeader('X-Protocol-Version',protocolVersion)
       res.setHeader('X-Plugin-Version',pluginVersion)
       res.setHeader('X-Server-Machine-Id',id)

@@ -92,12 +92,20 @@ export async function* events(response) {
   let pending=''
   for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
     pending += chunk
-    let end
-    while ((end=pending.indexOf('\n\n')) >= 0) {
-      const frame=pending.slice(0,end)
-      pending=pending.slice(end+2)
-      const data=frame.split('\n').filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trimStart()).join('\n')
-      if (data) yield JSON.parse(data)
+    let boundary
+    while ((boundary=/\r?\n\r?\n/.exec(pending))) {
+      const lines=pending.slice(0,boundary.index).split(/\r?\n/)
+      pending=pending.slice(boundary.index+boundary[0].length)
+      const data=lines.filter(line=>line.startsWith('data:')).map(line=>line.slice(5).trimStart()).join('\n')
+      if (!data) continue
+      const event=JSON.parse(data)
+      for (const line of lines) {
+        if (line.startsWith('id:')) {
+          const id=line.slice(3).trim()
+          if (/^\d+$/.test(id) && Number.isSafeInteger(Number(id))) event.id=Number(id)
+        } else if (line.startsWith('event:')) event.type=line.slice(6).trimStart()
+      }
+      yield event
     }
   }
 }
